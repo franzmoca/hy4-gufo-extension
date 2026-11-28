@@ -114,6 +114,9 @@ public:
     }
     return true;
   }
+  [[nodiscard]] bool Has(const std::string& name) const {
+    return header_.find(name) != nullptr;
+  }
   // Pointer to raw BF16 bytes of tensor `name`, checking its shape.
   bool RawBf16(const std::string& name,
                std::initializer_list<std::uint64_t> shape,
@@ -141,18 +144,45 @@ public:
     *count_out = count;
     return true;
   }
-  // The BF16 tensor `name` as floats, checking its shape.
+  // The BF16 or F32 tensor `name` as floats, checking its shape.
   bool Read(const std::string& name, std::initializer_list<std::uint64_t> shape,
             std::vector<float>* out, std::string* error) const {
-    const std::uint8_t* src = nullptr;
-    std::uint64_t count = 0;
-    if (!RawBf16(name, shape, &src, &count, error))
-      return false;
+    const json::Value* t = header_.find(name);
+    if (!t)
+      return Fail(error, "hy4 dfly: missing tensor " + name);
+    const std::string dtype = t->member_str("dtype");
+    if (dtype != "BF16" && dtype != "F32")
+      return Fail(error, "hy4 dfly: " + name + " is not BF16 or F32");
+    const json::Value* dims = t->find("shape");
+    const json::Value* offsets = t->find("data_offsets");
+    if (!dims || !offsets || offsets->items().size() != 2)
+      return Fail(error, "hy4 dfly: bad entry " + name);
+    std::vector<std::uint64_t> want(shape);
+    if (dims->items().size() != want.size())
+      return Fail(error, "hy4 dfly: unexpected shape of " + name);
+    std::uint64_t count = 1;
+    for (std::size_t i = 0; i < want.size(); ++i) {
+      if (dims->items()[i].as_size() != want[i])
+        return Fail(error, "hy4 dfly: unexpected shape of " + name);
+      count *= want[i];
+    }
+    const std::uint64_t elem_bytes = dtype == "F32" ? 4 : 2;
+    const std::uint64_t begin = offsets->items()[0].as_size();
+    const std::uint64_t end = offsets->items()[1].as_size();
+    if (end - begin != count * elem_bytes ||
+        data_ + end > static_cast<const std::uint8_t*>(map_) + size_) {
+      return Fail(error, "hy4 dfly: bad extent of " + name);
+    }
     out->resize(count);
-    for (std::uint64_t i = 0; i < count; ++i) {
-      std::uint16_t v;
-      std::memcpy(&v, src + 2 * i, 2);
-      (*out)[i] = Bf16(v);
+    const std::uint8_t* src = data_ + begin;
+    if (dtype == "F32") {
+      std::memcpy(out->data(), src, count * sizeof(float));
+    } else {
+      for (std::uint64_t i = 0; i < count; ++i) {
+        std::uint16_t v;
+        std::memcpy(&v, src + 2 * i, 2);
+        (*out)[i] = Bf16(v);
+      }
     }
     return true;
   }
@@ -169,6 +199,11 @@ private:
 struct Drafter::LayerWeights {
   Tensor attn_norm, q_a, q_a_norm, q_b, kv_a, kv_a_norm, wk_b, wv_b, gate, o, post_proj_norm, sinks;
   Tensor ffn_norm, ffn_gate, ffn_up, ffn_down;
+  // MoE FFN weights (DFly2-B6).
+  Tensor gate_inp, exp_bias, routed_down, routed_up;
+  Tensor gate_shexp, up_shexp, down_shexp;
+  Tensor gate_exps, up_exps, down_exps;
+  Tensor combine_norm;
 };
 
 struct Drafter::Buffers {
@@ -199,6 +234,18 @@ struct Drafter::Buffers {
   float* ffa = nullptr;            // [R][inter]
   float* ffb = nullptr;
   float* ffc = nullptr;
+  // MoE scratch (DFly2-B6).
+  float* moe_latent = nullptr;       // [R][moe_latent_]
+  float* moe_shared = nullptr;       // [R][hidden]
+  float* moe_sum = nullptr;          // [R][moe_latent_]
+  float* moe_logits = nullptr;       // [R][moe_num_experts_]
+  std::int32_t* moe_ids = nullptr;   // [R][moe_top_k_]
+  float* moe_w = nullptr;            // [R][moe_top_k_]
+  std::int32_t* moe_plan = nullptr;  // hy4_expert_plan_ints()
+  // AttentiveCorrection scratch (DFly2-B6).
+  float* ac_block_kv = nullptr;    // [S][kBlock][latent]
+  float* ac_gate_raw = nullptr;    // [S][heads]
+  std::int32_t* ac_pos = nullptr;  // [S]
   float* hs = nullptr;      // [S][hidden] each slot's hidden
   float* hk = nullptr;      // [S][hidden] corrected slots
   float* prefix = nullptr;  // [S][head_rows_] head prefix logits
@@ -214,6 +261,7 @@ struct Drafter::HostIo {
   std::int32_t tokens[kMaxSessions * kBlock];
   std::int32_t pos[kMaxSessions * kBlock];
   std::int32_t prev[kMaxSessions];
+  std::int32_t ac_pos[kMaxSessions];
   float conf[kMaxSessions];
   std::int32_t best[kMaxSessions];
   std::int32_t* table_new;  // [kMaxSessions * table_capacity_] pinned
@@ -242,7 +290,30 @@ std::unique_ptr<Drafter> Drafter::Load(const std::string& path, Model& target, s
   if (!st.Open(path, error)) return nullptr;
   std::unique_ptr<Drafter> d(new Drafter(target));
   d->mask_token_ = kMaskToken;
-  d->target_layers_.assign(std::begin(kTargetLayers), std::end(kTargetLayers));
+  const bool is_b6 = !st.Has("model.dfly_layers.0.input_layernorm.weight") &&
+                     st.Has("model.layers.0.input_layernorm.weight");
+  if (is_b6) {
+    d->is_moe_ = st.Has("model.layers.0.mlp.experts.gate_up_proj");
+    d->has_ac_ = st.Has("model.hidden_correction.attention.q_in.weight");
+    d->has_confidence_ = st.Has("model.confidence_head.proj.weight");
+    d->block_size_ = 6;
+    d->target_layers_ = {33, 37, 41};
+    d->moe_num_experts_ = 128;
+    d->moe_top_k_ = 3;
+    d->moe_inter_ = 1536;
+    d->moe_latent_ = 1536;
+    d->moe_route_scale_ = 3.998f;
+    d->moe_swiglu_limit_ = 10.0f;
+  } else {
+    d->is_moe_ = false;
+    d->has_ac_ = false;
+    d->has_confidence_ = true;
+    d->block_size_ = kBlock;
+    d->target_layers_.assign(std::begin(kTargetLayers),
+                             std::end(kTargetLayers));
+  }
+  const std::uint32_t n_layers =
+      static_cast<std::uint32_t>(d->target_layers_.size());
   for (const std::uint32_t l : d->target_layers_) {
     if (l >= c.n_layer || c.is_swa[l] || !c.has_indexer[l]) {
       Fail(error, "hy4 dfly: target layer " + std::to_string(l) + " is not a sparse indexer layer");
@@ -335,12 +406,42 @@ std::unique_ptr<Drafter> Drafter::Load(const std::string& path, Model& target, s
   auto vector = [&](const std::string& name, std::uint64_t n, Tensor* t) {
     return st.Read(name, {n}, &host, error) && upload_f32(1, n, t);
   };
+  auto load_kv_b = [&](const std::string& name, Tensor* wk_b,
+                       Tensor* wv_b) -> bool {
+    const std::uint8_t* kv_b_raw = nullptr;
+    std::uint64_t kv_b_count = 0;
+    if (!st.RawBf16(name, {kHeads * (kNope + kHeadV), kKvLora}, &kv_b_raw,
+                    &kv_b_count, error))
+      return false;
+    const auto* kv_b = reinterpret_cast<const std::uint16_t*>(kv_b_raw);
+    std::vector<std::uint16_t> wk_bf16(std::size_t{kHeads} * kKvLora * kNope);
+    for (std::uint32_t h = 0; h < kHeads; ++h) {
+      for (std::uint32_t r = 0; r < kNope; ++r) {
+        const std::uint16_t* row =
+            kv_b + (std::size_t{h} * (kNope + kHeadV) + r) * kKvLora;
+        for (std::uint32_t m = 0; m < kKvLora; ++m)
+          wk_bf16[(std::size_t{h} * kKvLora + m) * kNope + r] = row[m];
+      }
+    }
+    if (!upload_bf16(wk_bf16.data(), std::uint64_t{kHeads} * kKvLora, kNope,
+                     HY4_TYPE_Q8_0, wk_b))
+      return false;
+    std::vector<std::uint16_t> wv_bf16(std::size_t{kHeads} * kHeadV * kKvLora);
+    for (std::uint32_t h = 0; h < kHeads; ++h) {
+      std::memcpy(wv_bf16.data() + std::size_t{h} * kHeadV * kKvLora,
+                  kv_b + (std::size_t{h} * (kNope + kHeadV) + kNope) * kKvLora,
+                  std::size_t{kHeadV} * kKvLora * sizeof(std::uint16_t));
+    }
+    return upload_bf16(wv_bf16.data(), std::uint64_t{kHeads} * kHeadV, kKvLora,
+                       HY4_TYPE_Q8_0, wv_b);
+  };
 
-  const std::string top = "model.dfly_layers.";
-  d->layers_.resize(kLayers);
-  for (std::uint32_t i = 0; i < kLayers; ++i) {
+  const std::string layer_top = is_b6 ? "model.layers." : "model.dfly_layers.";
+  const std::string root = is_b6 ? "model." : "model.dfly_layers.";
+  d->layers_.resize(n_layers);
+  for (std::uint32_t i = 0; i < n_layers; ++i) {
     LayerWeights& l = d->layers_[i];
-    const std::string p = top + std::to_string(i) + ".";
+    const std::string p = layer_top + std::to_string(i) + ".";
     const std::string a = p + "self_attn.";
     bool ok =
         vector(p + "input_layernorm.weight", kHidden, &l.attn_norm) &&
@@ -354,64 +455,119 @@ std::unique_ptr<Drafter> Drafter::Load(const std::string& path, Model& target, s
         vector(a + "post_proj_norm.weight", kHidden, &l.post_proj_norm) &&
         vector(a + "learnable_sink_param", kHeads, &l.sinks) &&
         vector(p + "post_attention_layernorm.weight", kHidden, &l.ffn_norm) &&
-        matrix(p + "mlp.gate_proj.weight", kInter, kHidden, &l.ffn_gate,
-               true) &&
-        matrix(p + "mlp.up_proj.weight", kInter, kHidden, &l.ffn_up, true) &&
-        matrix(p + "mlp.down_proj.weight", kHidden, kInter, &l.ffn_down, true);
-    if (!ok) return nullptr;
-    // kv_b [heads][nope + v][kv_lora]: the key half goes in transposed
-    // ([heads][kv_lora][nope]) to absorb into the query, as the target's wk_b.
-    const std::uint8_t* kv_b_raw = nullptr;
-    std::uint64_t kv_b_count = 0;
-    if (!st.RawBf16(a + "kv_b_proj.weight",
-                    {kHeads * (kNope + kHeadV), kKvLora}, &kv_b_raw,
-                    &kv_b_count, error))
+        load_kv_b(a + "kv_b_proj.weight", &l.wk_b, &l.wv_b);
+    if (!ok)
       return nullptr;
-    const auto* kv_b = reinterpret_cast<const std::uint16_t*>(kv_b_raw);
-    std::vector<std::uint16_t> wk_bf16(std::size_t{kHeads} * kKvLora * kNope);
-    for (std::uint32_t h = 0; h < kHeads; ++h) {
-      for (std::uint32_t r = 0; r < kNope; ++r) {
-        const std::uint16_t* row =
-            kv_b + (std::size_t{h} * (kNope + kHeadV) + r) * kKvLora;
-        for (std::uint32_t m = 0; m < kKvLora; ++m)
-          wk_bf16[(std::size_t{h} * kKvLora + m) * kNope + r] = row[m];
+    if (d->is_moe_) {
+      const std::uint32_t E = d->moe_num_experts_;
+      const std::uint32_t F = d->moe_inter_;
+      const std::uint32_t L = d->moe_latent_;
+      const std::string m = p + "mlp.";
+      ok = st.Read(m + "gate.weight", {E, kHidden}, &host, error) &&
+           upload_f32(E, kHidden, &l.gate_inp) &&
+           vector(m + "expert_bias", E, &l.exp_bias) &&
+           matrix(m + "routed_expert_down_proj.weight", L, kHidden,
+                  &l.routed_down) &&
+           matrix(m + "routed_expert_up_proj.weight", kHidden, L,
+                  &l.routed_up) &&
+           matrix(m + "shared_experts.gate_proj.weight", F, kHidden,
+                  &l.gate_shexp, true) &&
+           matrix(m + "shared_experts.up_proj.weight", F, kHidden, &l.up_shexp,
+                  true) &&
+           matrix(m + "shared_experts.down_proj.weight", kHidden, F,
+                  &l.down_shexp, true) &&
+           vector(m + "combine_output_norm.weight", kHidden, &l.combine_norm);
+      if (!ok)
+        return nullptr;
+      const std::uint8_t* gu_raw = nullptr;
+      std::uint64_t gu_count = 0;
+      if (!st.RawBf16(m + "experts.gate_up_proj", {E, 2 * F, L}, &gu_raw,
+                      &gu_count, error))
+        return nullptr;
+      const std::size_t exp_elems = std::size_t{F} * L;
+      const auto* gu = reinterpret_cast<const std::uint16_t*>(gu_raw);
+      std::vector<std::uint16_t> gate_bf16(std::size_t{E} * exp_elems);
+      std::vector<std::uint16_t> up_bf16(std::size_t{E} * exp_elems);
+      for (std::uint32_t e = 0; e < E; ++e) {
+        std::memcpy(gate_bf16.data() + std::size_t{e} * exp_elems,
+                    gu + std::size_t{e} * 2 * exp_elems,
+                    exp_elems * sizeof(std::uint16_t));
+        std::memcpy(up_bf16.data() + std::size_t{e} * exp_elems,
+                    gu + (std::size_t{e} * 2 + 1) * exp_elems,
+                    exp_elems * sizeof(std::uint16_t));
       }
+      if (!upload_bf16(gate_bf16.data(), std::uint64_t{E} * F, L, HY4_TYPE_Q4_K,
+                       &l.gate_exps) ||
+          !upload_bf16(up_bf16.data(), std::uint64_t{E} * F, L, HY4_TYPE_Q4_K,
+                       &l.up_exps))
+        return nullptr;
+      const std::uint8_t* dn_raw = nullptr;
+      std::uint64_t dn_count = 0;
+      if (!st.RawBf16(m + "experts.down_proj", {E, L, F}, &dn_raw, &dn_count,
+                      error) ||
+          !upload_bf16(dn_raw, std::uint64_t{E} * L, F, HY4_TYPE_Q4_K,
+                       &l.down_exps))
+        return nullptr;
+    } else {
+      ok = matrix(p + "mlp.gate_proj.weight", kInter, kHidden, &l.ffn_gate,
+                  true) &&
+           matrix(p + "mlp.up_proj.weight", kInter, kHidden, &l.ffn_up, true) &&
+           matrix(p + "mlp.down_proj.weight", kHidden, kInter, &l.ffn_down,
+                  true);
+      if (!ok)
+        return nullptr;
     }
-    if (!upload_bf16(wk_bf16.data(), std::uint64_t{kHeads} * kKvLora, kNope,
-                     HY4_TYPE_Q8_0, &l.wk_b))
-      return nullptr;
-    std::vector<std::uint16_t> wv_bf16(std::size_t{kHeads} * kHeadV * kKvLora);
-    for (std::uint32_t h = 0; h < kHeads; ++h) {
-      std::memcpy(wv_bf16.data() + std::size_t{h} * kHeadV * kKvLora,
-                  kv_b + (std::size_t{h} * (kNope + kHeadV) + kNope) * kKvLora,
-                  std::size_t{kHeadV} * kKvLora * sizeof(std::uint16_t));
-    }
-    if (!upload_bf16(wv_bf16.data(), std::uint64_t{kHeads} * kHeadV, kKvLora,
-                     HY4_TYPE_Q8_0, &l.wv_b))
+  }
+  const std::string final_norm_name =
+      is_b6 ? (root + "norm.weight") : (root + "final_norm.weight");
+  bool ok =
+      vector(root + "mtp_fusion.enorm.weight", kHidden, &d->fuse_enorm_) &&
+      vector(root + "mtp_fusion.hnorm.weight", kHidden, &d->fuse_hnorm_) &&
+      matrix(root + "mtp_fusion.eh_proj.weight", kHidden, 2 * kHidden,
+             &d->fuse_eh_, true) &&
+      vector(root + "mtp_fusion.gate", kHidden, &d->fuse_gate_) &&
+      vector(root + "hidden_correction.hidden_norm.weight", kHidden,
+             &d->corr_hnorm_) &&
+      vector(root + "hidden_correction.embed_norm.weight", kHidden,
+             &d->corr_enorm_) &&
+      matrix(root + "hidden_correction.gate_proj.weight", kHidden, 2 * kHidden,
+             &d->corr_gate_, true) &&
+      matrix(root + "hidden_correction.up_proj.weight", kHidden, 2 * kHidden,
+             &d->corr_up_, true) &&
+      matrix(root + "hidden_correction.down_proj.weight", kHidden, kHidden,
+             &d->corr_down_, true) &&
+      vector(final_norm_name, kHidden, &d->final_norm_);
+  if (!ok) return nullptr;
+  if (d->has_ac_) {
+    const std::string ac = root + "hidden_correction.attention.";
+    ok = matrix(ac + "q_in.weight", kQLora, 2 * kHidden, &d->ac_q_in_) &&
+         vector(ac + "q_a_layernorm.weight", kQLora, &d->ac_q_a_norm_) &&
+         matrix(ac + "q_b_proj.weight", kHeads * kHeadK, kQLora, &d->ac_q_b_) &&
+         matrix(ac + "kv_in.weight", kLatent, 2 * kHidden, &d->ac_kv_in_) &&
+         vector(ac + "kv_a_layernorm.weight", kKvLora, &d->ac_kv_a_norm_) &&
+         load_kv_b(ac + "kv_b_proj.weight", &d->ac_wk_b_, &d->ac_wv_b_) &&
+         matrix(ac + "o_proj.weight", kHidden, kHeads * kHeadV, &d->ac_o_) &&
+         vector(ac + "learnable_sink_param", kHeads, &d->ac_sinks_) &&
+         st.Read(ac + "block_gate.weight", {kHeads, 2 * kHidden}, &host,
+                 error) &&
+         upload_f32(kHeads, 2 * kHidden, &d->ac_block_gate_) &&
+         st.Read(ac + "block_gate_bias", {kHeads, 16}, &host, error) &&
+         upload_f32(kHeads, 16, &d->ac_block_gate_bias_) &&
+         st.Read(ac + "block_rel_bias", {kHeads, 16}, &host, error) &&
+         upload_f32(kHeads, 16, &d->ac_block_rel_bias_) &&
+         vector(ac + "block_sink", kHeads, &d->ac_block_sink_);
+    if (!ok)
       return nullptr;
   }
-  bool ok = vector(top + "mtp_fusion.enorm.weight", kHidden, &d->fuse_enorm_) &&
-            vector(top + "mtp_fusion.hnorm.weight", kHidden, &d->fuse_hnorm_) &&
-            matrix(top + "mtp_fusion.eh_proj.weight", kHidden, 2 * kHidden,
-                   &d->fuse_eh_, true) &&
-            vector(top + "mtp_fusion.gate", kHidden, &d->fuse_gate_) &&
-            vector(top + "hidden_correction.hidden_norm.weight", kHidden,
-                   &d->corr_hnorm_) &&
-            vector(top + "hidden_correction.embed_norm.weight", kHidden,
-                   &d->corr_enorm_) &&
-            matrix(top + "hidden_correction.gate_proj.weight", kHidden,
-                   2 * kHidden, &d->corr_gate_, true) &&
-            matrix(top + "hidden_correction.up_proj.weight", kHidden,
-                   2 * kHidden, &d->corr_up_, true) &&
-            matrix(top + "hidden_correction.down_proj.weight", kHidden, kHidden,
-                   &d->corr_down_, true) &&
-            vector(top + "final_norm.weight", kHidden, &d->final_norm_) &&
-            st.Read(top + "confidence_head.proj.weight", {1, kHidden}, &host,
-                    error) &&
-            upload_f32(1, kHidden, &d->confidence_w_) &&
-            st.Read(top + "confidence_head.proj.bias", {1}, &host, error);
-  if (!ok) return nullptr;
-  d->confidence_b_ = host[0];
+  if (d->has_confidence_) {
+    ok = st.Read(root + "confidence_head.proj.weight", {1, kHidden}, &host,
+                 error) &&
+         upload_f32(1, kHidden, &d->confidence_w_) &&
+         st.Read(root + "confidence_head.proj.bias", {1}, &host, error);
+    if (!ok)
+      return nullptr;
+    d->confidence_b_ = host[0];
+  }
 
   Buffers& b = *d->buf_;
   b.max_sel = c.idx_top_k / c.kpool * c.kpool;
@@ -442,6 +598,20 @@ std::unique_ptr<Drafter> Drafter::Load(const std::string& path, Model& target, s
        DeviceAlloc(&b.hs, S * kHidden, own) &&
        DeviceAlloc(&b.hk, S * kHidden, own) &&
        DeviceAlloc(&b.logits, S * c.n_vocab, own);
+  if (ok && d->is_moe_) {
+    ok = DeviceAlloc(&b.moe_latent, R * d->moe_latent_, own) &&
+         DeviceAlloc(&b.moe_shared, R * kHidden, own) &&
+         DeviceAlloc(&b.moe_sum, R * d->moe_latent_, own) &&
+         DeviceAlloc(&b.moe_logits, R * d->moe_num_experts_, own) &&
+         DeviceAlloc(&b.moe_ids, R * d->moe_top_k_, own) &&
+         DeviceAlloc(&b.moe_w, R * d->moe_top_k_, own) &&
+         DeviceAlloc(&b.moe_plan, hy4_expert_plan_ints(), own);
+  }
+  if (ok && d->has_ac_) {
+    ok = DeviceAlloc(&b.ac_block_kv, S * kBlock * kLatent, own) &&
+         DeviceAlloc(&b.ac_gate_raw, S * kHeads, own) &&
+         DeviceAlloc(&b.ac_pos, S, own);
+  }
   if (!ok) {
     Fail(error, "hy4 dfly: scratch allocation failed");
     return nullptr;
@@ -628,11 +798,12 @@ bool Drafter::DraftBatch(std::span<const Session* const> sessions,
   if (ns > kMaxSessions || anchors.size() != ns || counts.size() != ns ||
       drafts.size() != ns)
     return Fail(error, "hy4 dfly: bad draft batch");
+  const std::uint32_t B = block_size_;
   std::uint32_t max_count = 0;
   for (std::uint32_t s = 0; s < ns; ++s) {
     drafts[s]->clear();
-    if (counts[s] >= kBlock)
-      return Fail(error, "hy4 dfly: at most 7 drafts per block");
+    if (counts[s] >= B)
+      return Fail(error, "hy4 dfly: draft count exceeds block size");
     if (!sessions[s]->TapsReady())
       return Fail(error, "hy4 dfly: the session has no taps at its frontier");
     if (sessions[s]->Position() == 0)
@@ -649,8 +820,8 @@ bool Drafter::DraftBatch(std::span<const Session* const> sessions,
   Buffers& b = *buf_;
   hipStream_t st = target_.stream();
   const Exec ex{st, target_.blas_, false, target_.gemv_scratch_};
-  // Session s's block is rows s * kBlock .. s * kBlock + kBlock - 1.
-  const std::uint32_t n = ns * kBlock;
+  // Session s's block is rows s * B .. s * B + B - 1.
+  const std::uint32_t n = ns * B;
   ++batches_;
   Table* tables[kMaxSessions] = {};
   if (table_capacity_ != 0) {
@@ -668,11 +839,10 @@ bool Drafter::DraftBatch(std::span<const Session* const> sessions,
   HostIo& io = *io_;
   for (std::uint32_t s = 0; s < ns; ++s) {
     const std::uint32_t a = sessions[s]->Position();  // the anchor's position
-    for (std::uint32_t i = 0; i < kBlock; ++i) {
-      io.tokens[s * kBlock + i] = i == 0 ? anchors[s] : mask_token_;
-      io.pos[s * kBlock + i] =
-          static_cast<std::int32_t>(a + i) +
-          sessions[s]->RopeDelta();  // text after any image
+    for (std::uint32_t i = 0; i < B; ++i) {
+      io.tokens[s * B + i] = i == 0 ? anchors[s] : mask_token_;
+      io.pos[s * B + i] = static_cast<std::int32_t>(a + i) +
+                          sessions[s]->RopeDelta();  // text after any image
     }
   }
   HY4_CHECK(hipMemcpyAsync(b.tokens, io.tokens, n * sizeof(std::int32_t),
@@ -685,7 +855,7 @@ bool Drafter::DraftBatch(std::span<const Session* const> sessions,
   // hnorm(h)).
   for (std::uint32_t s = 0; s < ns; ++s) {
     float* cat = b.cat + std::size_t{s} * 2 * kHidden;
-    HY4_CHECK(hy4_rms_norm(b.x + std::size_t{s} * kBlock * kHidden,
+    HY4_CHECK(hy4_rms_norm(b.x + std::size_t{s} * B * kHidden,
                            fuse_enorm_.f32(), cat, 1, kHidden, kHidden, kEps,
                            st));
     HY4_CHECK(hy4_rms_norm(sessions[s]->TapHidden(), fuse_hnorm_.f32(),
@@ -694,7 +864,7 @@ bool Drafter::DraftBatch(std::span<const Session* const> sessions,
   if (!MatVec(fuse_eh_, b.cat, b.f, kHidden, 2 * kHidden, ns, ex, error))
     return false;
   for (std::uint32_t s = 0; s < ns; ++s)
-    HY4_CHECK(hy4_mul_add(b.x + std::size_t{s} * kBlock * kHidden,
+    HY4_CHECK(hy4_mul_add(b.x + std::size_t{s} * B * kHidden,
                           b.f + std::size_t{s} * kHidden, fuse_gate_.f32(),
                           kHidden, kHidden, st));
 
@@ -702,7 +872,8 @@ bool Drafter::DraftBatch(std::span<const Session* const> sessions,
   const float scale = 1.0f / std::sqrt(static_cast<float>(kHeadK));
   float* x_buf = b.x;
   float* y_buf = b.y;
-  for (std::uint32_t i = 0; i < kLayers; ++i) {
+  const auto n_layers = static_cast<std::uint32_t>(layers_.size());
+  for (std::uint32_t i = 0; i < n_layers; ++i) {
     const LayerWeights& l = layers_[i];
     const std::uint32_t tl = target_layers_[i];
     HY4_CHECK(hy4_rms_norm(x_buf, l.attn_norm.f32(), b.xn, n, kHidden, kHidden,
@@ -736,13 +907,13 @@ bool Drafter::DraftBatch(std::span<const Session* const> sessions,
         sel = b.iota;
         sel_count = std::min(a, b.max_sel);
       }
-      const float* qfull = b.qfull + std::size_t{s} * kBlock * kHeads * kLatent;
-      const float* kva = b.kva + std::size_t{s} * kBlock * kLatent;
-      float* att = b.att + std::size_t{s} * kBlock * kHeads * kKvLora;
+      const float* qfull = b.qfull + std::size_t{s} * B * kHeads * kLatent;
+      const float* kva = b.kva + std::size_t{s} * B * kLatent;
+      float* att = b.att + std::size_t{s} * B * kHeads * kKvLora;
       HY4_CHECK(hy4_dfly_attention(
           qfull, session.KvRows(tl), session.KvRing(tl), sel, sel_count,
-          frontier, kva, l.sinks.f32(), scale, att, kBlock, kHeads, kLatent,
-          kKvLora, b.attn_work, b.attn_work_floats, st));
+          frontier, kva, l.sinks.f32(), scale, att, B, kHeads, kLatent, kKvLora,
+          b.attn_work, b.attn_work_floats, st));
     }
     HY4_CHECK(hy4_gemv_q8_0_grouped(l.wv_b.data, b.att, b.attv, kHeadV, kKvLora, kHeads, n,
                                     std::uint64_t{kHeads} * kKvLora, kKvLora, std::uint64_t{kHeads} * kHeadV, kHeadV,
@@ -757,16 +928,95 @@ bool Drafter::DraftBatch(std::span<const Session* const> sessions,
 
     HY4_CHECK(hy4_rms_norm(x_buf, l.ffn_norm.f32(), b.xn, n, kHidden, kHidden,
                            kEps, st));
-    if (!SwigluVec(l.ffn_gate, l.ffn_up, b.ffa, b.ffb, b.ffc, kInter, b.xn,
-                   kHidden, n, ex, error))
-      return false;
-    if (!MatVecAdd(l.ffn_down, b.ffc, x_buf, y_buf, kHidden, kInter, n, ex,
-                   error))
-      return false;
-    std::swap(x_buf, y_buf);
+    if (is_moe_) {
+      const std::uint32_t F = moe_inter_;
+      const std::uint32_t L = moe_latent_;
+      const std::uint32_t K = moe_top_k_;
+      if (!SwigluVec(l.gate_shexp, l.up_shexp, b.ffa, b.ffb, b.ffc, F, b.xn,
+                     kHidden, n, ex, error))
+        return false;
+      if (!MatVec(l.down_shexp, b.ffc, b.moe_shared, kHidden, F, n, ex, error))
+        return false;
+      if (!MatVec(l.gate_inp, b.xn, b.moe_logits, moe_num_experts_, kHidden, n,
+                  ex, error))
+        return false;
+      HY4_CHECK(hy4_route(b.moe_logits, l.exp_bias.f32(), b.moe_ids, b.moe_w, n,
+                          moe_num_experts_, K, 1, moe_route_scale_, st));
+      if (!MatVec(l.routed_down, b.xn, b.moe_latent, L, kHidden, n, ex, error))
+        return false;
+      const std::uint64_t exp_bytes =
+          std::uint64_t{F} * L / 256 * kQ4KBlockBytes;
+      constexpr std::uint32_t kMoeChunk = 12;
+      for (std::uint32_t r0 = 0; r0 < n; r0 += kMoeChunk) {
+        const std::uint32_t nc = std::min(kMoeChunk, n - r0);
+        const std::uint32_t slots = nc * K;
+        const std::int32_t* ids_c = b.moe_ids + std::size_t{r0} * K;
+        const float* w_c = b.moe_w + std::size_t{r0} * K;
+        const float* lat_c = b.moe_latent + std::size_t{r0} * L;
+        float* sum_c = b.moe_sum + std::size_t{r0} * L;
+        const std::int32_t* plan = nullptr;
+        if (nc > 1) {
+          HY4_CHECK(hy4_expert_plan(ids_c, slots, b.moe_plan, st));
+          plan = b.moe_plan;
+        }
+        HY4_CHECK(hy4_gemv_experts(HY4_TYPE_Q4_K, l.gate_exps.data,
+                                   l.up_exps.data, exp_bytes, lat_c, K, ids_c,
+                                   plan, w_c, moe_swiglu_limit_, b.ffc, F, L,
+                                   slots, nc, st));
+        HY4_CHECK(hy4_gemv_experts(HY4_TYPE_Q4_K, l.down_exps.data, nullptr,
+                                   exp_bytes, b.ffc, 1, ids_c, plan, nullptr,
+                                   0.0f, b.ffa, L, F, slots, nc, st));
+        HY4_CHECK(hy4_sum_slots(b.ffa, sum_c, nc, K, L, st));
+      }
+      if (!MatVecAdd(l.routed_up, b.moe_sum, b.moe_shared, y_buf, kHidden, L, n,
+                     ex, error))
+        return false;
+      HY4_CHECK(hy4_rms_norm_add(y_buf, l.combine_norm.f32(), x_buf, n, kHidden,
+                                 kEps, st));
+    } else {
+      if (!SwigluVec(l.ffn_gate, l.ffn_up, b.ffa, b.ffb, b.ffc, kInter, b.xn,
+                     kHidden, n, ex, error))
+        return false;
+      if (!MatVecAdd(l.ffn_down, b.ffc, x_buf, y_buf, kHidden, kInter, n, ex,
+                     error))
+        return false;
+      std::swap(x_buf, y_buf);
+    }
   }
   HY4_CHECK(hy4_rms_norm(x_buf, final_norm_.f32(), b.xn, n, kHidden, kHidden,
                          kEps, st));
+
+  // If AttentiveCorrection is present, populate slot 0's block key from
+  // [norm(b.xn[0]); norm(E(anchor))] so slots k >= 1 can attend to slot 0.
+  if (has_ac_) {
+    for (std::uint32_t s = 0; s < ns; ++s) {
+      io.prev[s] = anchors[s];
+      io.ac_pos[s] = io.pos[s * B + 0];
+      HY4_CHECK(hipMemcpyAsync(
+          b.hs + std::size_t{s} * kHidden, b.xn + std::size_t{s} * B * kHidden,
+          kHidden * sizeof(float), hipMemcpyDeviceToDevice, st));
+    }
+    HY4_CHECK(hipMemcpyAsync(b.prev, io.prev, ns * sizeof(std::int32_t),
+                             hipMemcpyHostToDevice, st));
+    HY4_CHECK(hipMemcpyAsync(b.ac_pos, io.ac_pos, ns * sizeof(std::int32_t),
+                             hipMemcpyHostToDevice, st));
+    HY4_CHECK(hy4_embed_q8_0(tw.tok_embd.data, b.prev, ns, kHidden, b.y, st));
+    HY4_CHECK(hy4_rms_norm_pair_cat(b.hs, corr_hnorm_.f32(), b.y,
+                                    corr_enorm_.f32(), b.cat, ns, kHidden, kEps,
+                                    st));
+    if (!MatVec(ac_kv_in_, b.cat, b.kva, kLatent, 2 * kHidden, ns, ex, error))
+      return false;
+    HY4_CHECK(hy4_rms_norm(b.kva, ac_kv_a_norm_.f32(), b.kva, ns, kKvLora,
+                           kLatent, kEps, st));
+    HY4_CHECK(hy4_rope_3d(b.kva, b.ac_pos, nullptr, ns, 1, kLatent, kLatent,
+                          kKvLora, kRope, base, st));
+    for (std::uint32_t s = 0; s < ns; ++s) {
+      HY4_CHECK(hipMemcpyAsync(b.ac_block_kv + std::size_t{s} * B * kLatent,
+                               b.kva + std::size_t{s} * kLatent,
+                               kLatent * sizeof(float), hipMemcpyDeviceToDevice,
+                               st));
+    }
+  }
 
   // Slot k predicts the token at a + k from its hidden, corrected by the
   // token before it, through the target's LM head. The confidence head reads
@@ -795,9 +1045,10 @@ bool Drafter::DraftBatch(std::span<const Session* const> sessions,
     for (std::uint32_t j = 0; j < na; ++j) {
       io.prev[j] =
           prev[active[j]];  // read by the copy before the synchronization below
+      io.ac_pos[j] = io.pos[active[j] * B + k];
       HY4_CHECK(
           hipMemcpyAsync(b.hs + std::size_t{j} * kHidden,
-                         b.xn + (std::size_t{active[j]} * kBlock + k) * kHidden,
+                         b.xn + (std::size_t{active[j]} * B + k) * kHidden,
                          kHidden * sizeof(float), hipMemcpyDeviceToDevice, st));
     }
     HY4_CHECK(hipMemcpyAsync(b.prev, io.prev, na * sizeof(std::int32_t),
@@ -812,26 +1063,93 @@ bool Drafter::DraftBatch(std::span<const Session* const> sessions,
     if (!MatVecAdd(corr_down_, b.ffc, b.hs, b.hk, kHidden, kHidden, na, ex,
                    error))
       return false;
-    // The confidence head: the chance the target accepts this slot's draft.
-    if (!MatVec(confidence_w_, b.hk, b.conf, 1, kHidden, na, ex, error))
-      return false;
-    HY4_CHECK(hipMemcpyAsync(io.conf, b.conf, na * sizeof(float),
-                             hipMemcpyDeviceToHost, st));
-    HY4_CHECK(hipStreamSynchronize(st));
-    const float slot_thr =
-        (k == 1 && min_accept_first >= 0.0f) ? min_accept_first : min_accept;
+    if (has_ac_) {
+      HY4_CHECK(hipMemcpyAsync(b.ac_pos, io.ac_pos, na * sizeof(std::int32_t),
+                               hipMemcpyHostToDevice, st));
+      if (!MatVecPair(ac_q_in_, b.qr, kQLora, ac_kv_in_, b.kva, kLatent, b.cat,
+                      2 * kHidden, na, ex, error))
+        return false;
+      HY4_CHECK(hy4_mla_prep(b.qr, ac_q_a_norm_.f32(), kQLora, b.kva,
+                             ac_kv_a_norm_.f32(), kKvLora, kLatent, b.ac_pos,
+                             nullptr, kRope, base, kEps, na, st));
+      for (std::uint32_t j = 0; j < na; ++j) {
+        const std::uint32_t s = active[j];
+        HY4_CHECK(hipMemcpyAsync(
+            b.ac_block_kv + (std::size_t{s} * B + k) * kLatent,
+            b.kva + std::size_t{j} * kLatent, kLatent * sizeof(float),
+            hipMemcpyDeviceToDevice, st));
+      }
+      if (!MatVec(ac_q_b_, b.qr, b.q, kHeads * kHeadK, kQLora, na, ex, error))
+        return false;
+      HY4_CHECK(hy4_rope_3d_copy(b.q, b.ac_pos, nullptr, na, kHeads,
+                                 std::uint64_t{kHeads} * kHeadK, kHeadK, kNope,
+                                 kRope, base, b.qfull + kKvLora,
+                                 std::uint64_t{kHeads} * kLatent, kLatent, st));
+      HY4_CHECK(hy4_gemv_q8_0_grouped(
+          ac_wk_b_.data, b.q, b.qfull, kKvLora, kNope, kHeads, na,
+          std::uint64_t{kHeads} * kHeadK, kHeadK,
+          std::uint64_t{kHeads} * kLatent, kLatent, st));
+      if (!MatVec(ac_block_gate_, b.cat, b.ac_gate_raw, kHeads, 2 * kHidden, na,
+                  ex, error))
+        return false;
+      const std::uint32_t ac_tap = n_layers - 1;
+      const std::uint32_t ac_tl = target_layers_[ac_tap];
+      for (std::uint32_t j = 0; j < na; ++j) {
+        const std::uint32_t s = active[j];
+        const Session& session = *sessions[s];
+        const std::uint32_t a = session.Position();
+        const std::int32_t frontier = static_cast<std::int32_t>(a) - 1;
+        std::uint32_t sel_count = 0;
+        const std::int32_t* sel = session.TapSelection(ac_tap, &sel_count);
+        if (!sel) {
+          sel = b.iota;
+          sel_count = std::min(a, b.max_sel);
+        }
+        const float* qfull_j = b.qfull + std::size_t{j} * kHeads * kLatent;
+        float* att_j = b.att + std::size_t{j} * kHeads * kKvLora;
+        HY4_CHECK(hy4_dfly_attention(
+            qfull_j, session.KvRows(ac_tl), session.KvRing(ac_tl), sel,
+            sel_count, frontier, nullptr, ac_sinks_.f32(), scale, att_j, 1,
+            kHeads, kLatent, kKvLora, b.attn_work, b.attn_work_floats, st));
+        HY4_CHECK(hy4_dfly_block_gated_attn(
+            qfull_j, b.ac_block_kv + std::size_t{s} * B * kLatent,
+            ac_block_rel_bias_.f32(), ac_block_sink_.f32(),
+            b.ac_gate_raw + std::size_t{j} * kHeads, ac_block_gate_bias_.f32(),
+            scale, k, kHeads, kLatent, kKvLora, att_j, st));
+      }
+      HY4_CHECK(hy4_gemv_q8_0_grouped(
+          ac_wv_b_.data, b.att, b.attv, kHeadV, kKvLora, kHeads, na,
+          std::uint64_t{kHeads} * kKvLora, kKvLora,
+          std::uint64_t{kHeads} * kHeadV, kHeadV, st));
+      if (!MatVec(ac_o_, b.attv, b.y, kHidden, kHeads * kHeadV, na, ex, error))
+        return false;
+      HY4_CHECK(hy4_add(b.hk, b.y, b.hk, std::uint64_t{na} * kHidden, st));
+    }
     std::uint32_t kept_j[kMaxSessions];
     std::uint32_t kept = 0;
-    for (std::uint32_t j = 0; j < na; ++j) {
-      const std::uint32_t s = active[j];
-      accept[s] *= 1.0f / (1.0f + std::exp(-(io.conf[j] + confidence_b_)));
-      if (accept[s] < slot_thr)
-        going[s] = false;
-      else
+    if (has_confidence_) {
+      // The confidence head: the chance the target accepts this slot's draft.
+      if (!MatVec(confidence_w_, b.hk, b.conf, 1, kHidden, na, ex, error))
+        return false;
+      HY4_CHECK(hipMemcpyAsync(io.conf, b.conf, na * sizeof(float),
+                               hipMemcpyDeviceToHost, st));
+      HY4_CHECK(hipStreamSynchronize(st));
+      const float slot_thr =
+          (k == 1 && min_accept_first >= 0.0f) ? min_accept_first : min_accept;
+      for (std::uint32_t j = 0; j < na; ++j) {
+        const std::uint32_t s = active[j];
+        accept[s] *= 1.0f / (1.0f + std::exp(-(io.conf[j] + confidence_b_)));
+        if (accept[s] < slot_thr)
+          going[s] = false;
+        else
+          kept_j[kept++] = j;
+      }
+      if (kept == 0)
+        break;
+    } else {
+      for (std::uint32_t j = 0; j < na; ++j)
         kept_j[kept++] = j;
     }
-    if (kept == 0)
-      break;
     // If a shared verify-row budget caps this slot, keep the highest-confidence
     // sessions and stop the rest (kept <= kMaxSessions = 8).
     if (total_budget > 0 && total_drafted + kept > total_budget) {

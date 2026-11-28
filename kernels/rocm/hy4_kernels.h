@@ -269,6 +269,19 @@ int hy4_dfly_attention(const float* q, const uint16_t* cache, uint32_t ring,
                        uint32_t dv, float* work, uint64_t work_floats,
                        hipStream_t stream);
 
+/* AttentiveCorrection gated block-prefix read: for a single slot `slot` (0..15)
+ * of a draft block, attends q [heads][dk] over block_kv [slot + 1][dk] with
+ * rel_bias [heads][16], block_sink [heads], and per-head gate
+ * tanh(gate_raw[h] + gate_bias[h][slot]), adding the result into att
+ * [heads][dv].
+ */
+int hy4_dfly_block_gated_attn(const float* q, const float* block_kv,
+                              const float* rel_bias, const float* block_sink,
+                              const float* gate_raw, const float* gate_bias,
+                              float scale, uint32_t slot, uint32_t heads,
+                              uint32_t dk, uint32_t dv, float* att,
+                              hipStream_t stream);
+
 /* hy4_mla_attention for prefill on the matrix cores (binary16 operands, FP32
  * softmax and accumulation; q as binary16 bits from hy4_mla_absorb), each
  * token over exactly its own keys, so a token's result does not depend on the

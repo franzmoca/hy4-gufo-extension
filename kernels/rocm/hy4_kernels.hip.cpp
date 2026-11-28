@@ -1282,7 +1282,7 @@ __global__ void __launch_bounds__(kDflyAttnWarps * 32)
                    const float* kva, float scale, float* part_ml,
                    float* part_acc, uint32_t n, uint32_t heads) {
   const uint32_t split = blockIdx.x, t = blockIdx.z;
-  const uint32_t count = sel_count + n;
+  const uint32_t count = sel_count + (kva != nullptr ? n : 0u);
   const uint32_t keys = AttnSplitKeys(count, kDflyAttnSplits);
   const uint32_t begin = split * keys;
   if (begin >= count)
@@ -3688,7 +3688,76 @@ int hy4_dfly_attention(const float* q, const uint16_t* cache, uint32_t ring,
                              sel, sel_count, limit, kva, scale, part_ml,
                              part_acc, n, heads);
   DflyAttnCombine<<<dim3(heads, n), kAttnDv / 4, 0, stream>>>(
-      part_ml, part_acc, sel_count + n, sinks, out, heads);
+      part_ml, part_acc, sel_count + (kva != nullptr ? n : 0u), sinks, out,
+      heads);
+  return Status();
+}
+
+__global__ void DflyBlockGatedAttn(const float* q, const float* block_kv,
+                                   const float* rel_bias,
+                                   const float* block_sink,
+                                   const float* gate_raw,
+                                   const float* gate_bias, float scale,
+                                   uint32_t slot, uint32_t heads, uint32_t dk,
+                                   uint32_t dv, float* att) {
+  const uint32_t h = blockIdx.x;
+  if (h >= heads)
+    return;
+  const uint32_t tid = threadIdx.x;
+  const uint32_t n_keys = slot + 1;
+  __shared__ float sh_logits[16];
+  __shared__ float sh_reduce[2];
+  const float* qh = q + (uint64_t)h * dk;
+  for (uint32_t t = 0; t < n_keys; ++t) {
+    const float* kt = block_kv + (uint64_t)t * dk;
+    float s = 0.0f;
+    for (uint32_t d = tid; d < dk; d += blockDim.x)
+      s += qh[d] * kt[d];
+    for (int off = 16; off > 0; off >>= 1)
+      s += __shfl_down(s, off, 32);
+    if ((tid & 31) == 0)
+      sh_reduce[tid >> 5] = s;
+    __syncthreads();
+    if (tid == 0) {
+      sh_logits[t] = (sh_reduce[0] + sh_reduce[1]) * scale +
+                     rel_bias[(uint64_t)h * 16 + (slot - t)];
+    }
+    __syncthreads();
+  }
+  __shared__ float sh_weights[16];
+  if (tid == 0) {
+    float mx = block_sink[h];
+    for (uint32_t t = 0; t < n_keys; ++t)
+      mx = fmaxf(mx, sh_logits[t]);
+    float denom = expf(block_sink[h] - mx);
+    for (uint32_t t = 0; t < n_keys; ++t)
+      denom += expf(sh_logits[t] - mx);
+    const float g = tanhf(gate_raw[h] + gate_bias[(uint64_t)h * 16 + slot]);
+    const float inv = g / denom;
+    for (uint32_t t = 0; t < n_keys; ++t)
+      sh_weights[t] = expf(sh_logits[t] - mx) * inv;
+  }
+  __syncthreads();
+  float* out = att + (uint64_t)h * dv;
+  for (uint32_t d = tid; d < dv; d += blockDim.x) {
+    float acc = 0.0f;
+    for (uint32_t t = 0; t < n_keys; ++t)
+      acc += sh_weights[t] * block_kv[(uint64_t)t * dk + d];
+    out[d] += acc;
+  }
+}
+
+int hy4_dfly_block_gated_attn(const float* q, const float* block_kv,
+                              const float* rel_bias, const float* block_sink,
+                              const float* gate_raw, const float* gate_bias,
+                              float scale, uint32_t slot, uint32_t heads,
+                              uint32_t dk, uint32_t dv, float* att,
+                              hipStream_t stream) {
+  if (heads == 0 || slot >= 16)
+    return 1;
+  DflyBlockGatedAttn<<<dim3(heads), 64, 0, stream>>>(
+      q, block_kv, rel_bias, block_sink, gate_raw, gate_bias, scale, slot,
+      heads, dk, dv, att);
   return Status();
 }
 
