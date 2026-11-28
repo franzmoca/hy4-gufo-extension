@@ -44,6 +44,12 @@ Model::~Model() {
   if (blas_) (void)hipblasDestroy(static_cast<hipblasHandle_t>(blas_));
   scratch_.reset();
   for (void* p : allocations_) (void)hipFree(p);
+  if (side_done_)
+    (void)hipEventDestroy(side_done_);
+  if (side_start_)
+    (void)hipEventDestroy(side_start_);
+  if (side_stream_)
+    (void)hipStreamDestroy(side_stream_);
   if (stream_) (void)hipStreamDestroy(stream_);
 }
 

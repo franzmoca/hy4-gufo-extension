@@ -246,6 +246,9 @@ struct LinearArgs {
   int splits;
   unsigned* done;  // per (row block, column group) split arrival counters
   const float* gate{nullptr};  // inputs are silu(gate) * x, gate laid out as x
+  const float* route_w{
+      nullptr};              // optional per-row weight when gate != nullptr
+  float swiglu_clamp{0.0F};  // optional clamp limit when gate != nullptr
 };
 
 __device__ __forceinline__ std::uint32_t ExpertOf(const LinearArgs& a,
@@ -387,12 +390,22 @@ __device__ __forceinline__ void GemvBody(
               a.w.suh + static_cast<std::size_t>(ExpertOf(a, row)) * a.w.in + c;
           const uint2 sh = *reinterpret_cast<const uint2*>(suh);
           if (a.gate != nullptr) {
-            // SwigluKernel's product, formed while staging.
+            // SwigluKernel's product (with optional clamp and route weight),
+            // formed while staging.
             const float4 gf = *reinterpret_cast<const float4*>(a.gate + at);
             const float g[4] = {gf.x, gf.y, gf.z, gf.w};
+            const float rw = a.route_w != nullptr ? a.route_w[row] : 1.0F;
+            const float lim = a.swiglu_clamp;
 #pragma unroll
-            for (int i = 0; i < 4; ++i)
-              in[i] = g[i] * (1.0F / (1.0F + __expf(-g[i]))) * in[i];
+            for (int i = 0; i < 4; ++i) {
+              float gg = g[i];
+              float uu = in[i];
+              if (lim > 0.0F) {
+                gg = fminf(gg, lim);
+                uu = fminf(fmaxf(uu, -lim), lim);
+              }
+              in[i] = gg * (1.0F / (1.0F + __expf(-gg))) * uu * rw;
+            }
           }
           const __half2 s01 = *reinterpret_cast<const __half2*>(&sh.x);
           const __half2 s23 = *reinterpret_cast<const __half2*>(&sh.y);
@@ -1398,7 +1411,8 @@ __global__ void Exl3GatherScalesKernel(const std::uint8_t* base,
 bool Exl3Linear(const Exl3Weights& w, const float* x, std::uint32_t ldx,
                 std::uint32_t x_div, const std::int32_t* ids, float* y,
                 std::uint32_t ldy, std::uint32_t rows,
-                const Exl3Scratch& scratch, hipStream_t stream) {
+                const Exl3Scratch& scratch, hipStream_t stream,
+                const float* gate, const float* route_w, float swiglu_clamp) {
   if (rows == 0)
     return true;
   if (w.tiles == nullptr || w.in % 128 != 0 || w.out % 128 != 0 ||
@@ -1437,7 +1451,12 @@ bool Exl3Linear(const Exl3Weights& w, const float* x, std::uint32_t ldx,
                  scratch.xh,
                  scratch.partial,
                  splits,
-                 scratch.done};
+                 scratch.done,
+                 gate != nullptr
+                     ? gate + static_cast<std::size_t>(r0 / x_div) * ldx
+                     : nullptr,
+                 route_w != nullptr ? route_w + r0 : nullptr,
+                 swiglu_clamp};
     // Wide verification shares each decoded tile across 64 rows.
     // Verification rows share each decoded tile: the narrowest row group
     // that holds them, or 64 rows for wide passes.
@@ -1563,7 +1582,9 @@ bool Exl3LinearGroup(const Exl3Job* jobs, int count, const Exl3Scratch& scratch,
                    scratch.partial + partial,
                    splits,
                    scratch.done + done,
-                   job.gate};
+                   job.gate,
+                   job.route_w,
+                   job.swiglu_clamp};
     if (splits > 1) {
       partial += static_cast<std::size_t>(splits) * job.rows * w.out;
       done += static_cast<std::size_t>(job.rows) * groups;
