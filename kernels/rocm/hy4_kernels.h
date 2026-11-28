@@ -482,6 +482,9 @@ int hy4_sgemm_nt(const float* x, const float* w, float* y, uint32_t n,
  * equals hy4_sgemm_nt on the widened weights. */
 int hy4_sgemm_nt_bf16(const float* x, const uint16_t* w, float* y, uint32_t n,
                       uint32_t m, uint32_t k, hipStream_t stream);
+/* hy4_sgemm_nt for binary16 w, which also widens exactly to FP32. */
+int hy4_sgemm_nt_f16(const float* x, const uint16_t* w, float* y, uint32_t n,
+                     uint32_t m, uint32_t k, hipStream_t stream);
 /* dst [count] = src as BF16 bits, rounded to nearest even. *inexact (device)
  * is set to 1 when some value is not exactly a BF16 value; the caller zeroes
  * it first. dst must not overlap src. */
