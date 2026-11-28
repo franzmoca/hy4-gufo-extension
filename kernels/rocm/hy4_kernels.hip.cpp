@@ -2089,11 +2089,12 @@ __global__ void DequantQ8_0(const BlockQ8_0* src, uint64_t blocks, float* out) {
 }
 
 // y[t][r] = sum_c x[t][c] w[r][c] in FP32 for batched passes (the router and
-// the indexer's FP32 projections). Block: 64 tokens x 128 rows, 256 threads
-// of 4 tokens x 8 rows; K in steps of 32 through LDS, transposed so each
-// thread reads its tokens and rows as float4. Every output sums c = 0 .. k-1
-// in order in one accumulator, so a token's result does not depend on the
-// pass or the other tokens. k must be a multiple of 32.
+// the indexer's FP32 projections; BF16 and binary16 weights widen exactly).
+// Block: 64 tokens x 128 rows, 256 threads of 4 tokens x 8 rows; K in steps of
+// 32 through LDS, transposed so each thread reads its tokens and rows as
+// float4. Every output sums c = 0 .. k-1 in order in one accumulator, so a
+// token's result does not depend on the pass or the other tokens. k must be a
+// multiple of 32.
 constexpr uint32_t kSgTok = 64, kSgRows = 128, kSgK = 32;
 __device__ __forceinline__ float4 Load4(const float* w) {
   return *reinterpret_cast<const float4*>(w);
@@ -2103,6 +2104,12 @@ __device__ __forceinline__ float4 Load4(const uint16_t* w) {
   return make_float4(
       __uint_as_float(raw.x << 16), __uint_as_float(raw.x & 0xffff0000u),
       __uint_as_float(raw.y << 16), __uint_as_float(raw.y & 0xffff0000u));
+}
+__device__ __forceinline__ float4 Load4(const __half* w) {
+  const uint2 raw = *reinterpret_cast<const uint2*>(w);
+  const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+  const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+  return make_float4(lo.x, lo.y, hi.x, hi.y);
 }
 template<typename W>
 __global__ void __launch_bounds__(256)
@@ -4111,6 +4118,18 @@ int hy4_sgemm_nt_bf16(const float* x, const uint16_t* w, float* y, uint32_t n,
   SgemmNt<uint16_t>
       <<<dim3((m + kSgRows - 1) / kSgRows, (n + kSgTok - 1) / kSgTok), 256, 0,
          stream>>>(x, w, y, n, m, k);
+  return Status();
+}
+
+int hy4_sgemm_nt_f16(const float* x, const uint16_t* w, float* y, uint32_t n,
+                     uint32_t m, uint32_t k, hipStream_t stream) {
+  if (n == 0)
+    return 0;
+  if (k % kSgK != 0)
+    return 1;
+  SgemmNt<__half>
+      <<<dim3((m + kSgRows - 1) / kSgRows, (n + kSgTok - 1) / kSgTok), 256, 0,
+         stream>>>(x, reinterpret_cast<const __half*>(w), y, n, m, k);
   return Status();
 }
 

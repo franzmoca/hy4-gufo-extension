@@ -1900,6 +1900,22 @@ void TestBf16() {
          "sgemm_nt_bf16 status");
   Expect(Host(a, n * m) == Host(b, n * m),
          "sgemm_nt_bf16 equals sgemm_nt on the widened weights");
+
+  // Binary16 weights, as EXL3 checkpoints store routers and projections.
+  std::vector<uint16_t> wh(m * k);
+  std::vector<float> wf(m * k);
+  for (std::size_t i = 0; i < wh.size(); ++i) {
+    wh[i] = HalfBits(w[i]);
+    wf[i] = static_cast<float>(HalfValue(wh[i]));
+  }
+  float* c = Device(std::vector<float>(n * m));
+  Expect(hy4_sgemm_nt(dx, Device(wf), a, n, m, k, nullptr) == 0 &&
+             hy4_sgemm_nt_f16(dx, Device(wh), c, n, m, k, nullptr) == 0,
+         "sgemm_nt_f16 status");
+  Expect(Host(a, n * m) == Host(c, n * m),
+         "sgemm_nt_f16 equals sgemm_nt on the widened weights");
+  Expect(hy4_sgemm_nt_f16(dx, Device(wh), c, n, m, 100, nullptr) != 0,
+         "sgemm_nt_f16 rejects k % 32");
 }
 
 // The FP32-activation decode GEMVs against double precision on the

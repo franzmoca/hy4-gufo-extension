@@ -99,6 +99,12 @@ bool MatVec(const Tensor& w, const float* x, float* y, std::uint32_t m,
       }
       [[fallthrough]];
     case HY4_TYPE_F16:
+      // EXL3 checkpoints keep their routers and indexer projections binary16.
+      if (batched && w.type == HY4_TYPE_F16 && k % 32 == 0) {
+        HY4_CHECK(hy4_sgemm_nt_f16(x, static_cast<const std::uint16_t*>(w.data),
+                                   y, n, m, k, stream));
+        return true;
+      }
       HY4_CHECK(hy4_gemv_float(w.type, w.data, x, y, m, k, n, stream));
       return true;
     case HY4_TYPE_BF16:
