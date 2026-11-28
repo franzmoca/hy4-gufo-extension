@@ -19,18 +19,25 @@
 #include <string>
 #include <vector>
 
+#include "exl3/rocm/exl3.hpp"
 #include "runtime/hy4_config.hpp"
 
 namespace gufo::models::hy4_flash {
 
 class EngramReader;
 
-/// A resident weight: device bytes, ggml type and GGUF dimensions.
+/// Synthetic tensor type for EXL3 trellis matrices (outside ggml_type range).
+inline constexpr int kTypeExl3 = 1000;
+
+/// A resident weight: device bytes, ggml type (or kTypeExl3) and dimensions.
 struct Tensor {
   const void* data = nullptr;
   int type = 0;
   std::vector<std::uint64_t> dims;
-  [[nodiscard]] explicit operator bool() const { return data != nullptr; }
+  exl3::rocm::Exl3Weights exl3{};
+  [[nodiscard]] explicit operator bool() const {
+    return data != nullptr || (type == kTypeExl3 && exl3.tiles != nullptr);
+  }
   [[nodiscard]] const float* f32() const { return static_cast<const float*>(data); }
 };
 
@@ -130,6 +137,8 @@ public:
   [[nodiscard]] const Weights& weights() const { return weights_; }
   [[nodiscard]] hipStream_t stream() const { return stream_; }
   [[nodiscard]] std::uint64_t ResidentBytes() const { return resident_bytes_; }
+  /// SHA-256 hex identity of an EXL3 pack (empty for GGUF models).
+  [[nodiscard]] std::string Exl3Identity() const;
 
   [[nodiscard]] std::unique_ptr<Session> CreateSession(std::uint32_t max_context,
                                                        std::string* error);
@@ -175,6 +184,9 @@ private:
   friend class Session;
   friend class Drafter;
   Model() = default;
+  static std::unique_ptr<Model> LoadExl3(const std::string& dir_path,
+                                         std::string* error,
+                                         std::uint32_t max_context);
   bool AllocScratch(std::string* error);
   bool RouterToBf16(std::string* error);
 
@@ -188,7 +200,12 @@ private:
   hipStream_t stream_ = nullptr;
   void* blas_ = nullptr;  // hipblasHandle_t
   void* gemv_scratch_ = nullptr;                 // hy4_gemv's, for stream_
-  std::unique_ptr<EngramReader> engram_reader_;  // FP8 rows, direct reads
+  exl3::rocm::Exl3Scratch exl3_scratch_{};       // shared EXL3 scratch
+  std::unique_ptr<EngramReader> engram_reader_;  // FP8 or EXL3 rows, direct reads
+  // EXL3 Engram trellis metadata (when engram_exl3_k_ > 0).
+  int engram_exl3_k_ = 0;
+  // [modules][cols][engram_dim] fp16 biases for EXL3 Engram decoding.
+  std::vector<std::uint16_t> engram_exl3_bias_;
   // Precomputed Barrett reciprocals floor(2^64 / p) for config_.engram_primes.
   std::vector<std::uint64_t> engram_prime_inv_;
   std::int32_t image_token_ = -1;

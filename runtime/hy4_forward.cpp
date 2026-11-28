@@ -15,6 +15,8 @@
 #include <string>
 #include <vector>
 
+#include "exl3/reference.hpp"
+#include "exl3/rocm/exl3.hpp"
 #include "kernels/rocm/hy4_kernels.h"
 #include "kernels/rocm/mmq/hy4_mmq.h"
 #include "runtime/hy4_engram.hpp"
@@ -132,6 +134,23 @@ bool MatVec(const Tensor& w, const float* x, float* y, std::uint32_t m,
         return true;
       }
       break;
+    case kTypeExl3: {
+      if (!ex.exl3_scratch)
+        return Fail(error, "hy4: missing EXL3 scratch");
+      if (batched) {
+        exl3::rocm::Exl3GemmRoute route{};
+        exl3::rocm::Exl3GemmOut out{};
+        if (xh) out.x_half = reinterpret_cast<const __half*>(xh);
+        if (!exl3::rocm::Exl3LinearGemm(w.exl3, x, k, 1, nullptr, n, y, m, n,
+                                        route, *ex.exl3_scratch, stream, out))
+          return Fail(error, "hy4: EXL3 dense GEMM failed");
+        return true;
+      }
+      if (!exl3::rocm::Exl3Linear(w.exl3, x, k, 1, nullptr, y, m, n,
+                                  *ex.exl3_scratch, stream))
+        return Fail(error, "hy4: EXL3 dense GEMV failed");
+      return true;
+    }
     default:
       break;
   }
@@ -141,6 +160,27 @@ bool MatVec(const Tensor& w, const float* x, float* y, std::uint32_t m,
 bool DenseF16(const Tensor& w, const void* x, void* y, std::uint32_t m,
               std::uint32_t k, std::uint32_t n, std::uint32_t io,
               const Exec& ex, std::string* error) {
+  if (w.type == kTypeExl3) {
+    if (!ex.exl3_scratch || w.dims.size() < 2 || w.dims[0] != k ||
+        w.dims[1] != m)
+      return Fail(error, "hy4: invalid EXL3 DenseF16 projection");
+    exl3::rocm::Exl3GemmRoute route{};
+    exl3::rocm::Exl3GemmOut out{};
+    const float* xf = nullptr;
+    float* yf = nullptr;
+    if (io & HY4_F16_X_HALF)
+      out.x_half = static_cast<const __half*>(x);
+    else
+      xf = static_cast<const float*>(x);
+    if (io & HY4_F16_OUT_HALF)
+      out.y_half = static_cast<__half*>(y);
+    else
+      yf = static_cast<float*>(y);
+    if (!exl3::rocm::Exl3LinearGemm(w.exl3, xf, k, 1, nullptr, n, yf, m, n,
+                                    route, *ex.exl3_scratch, ex.stream, out))
+      return Fail(error, "hy4: EXL3 DenseF16 GEMM failed");
+    return true;
+  }
   const bool quantized = w.type == HY4_TYPE_Q8_0 || w.type == HY4_TYPE_Q4_K ||
                          w.type == HY4_TYPE_Q6_K;
   if (!quantized || k % 256 != 0 || m % 16 != 0 || w.dims.size() < 2 ||
@@ -285,6 +325,11 @@ bool Model::AllocScratchRows(Scratch& s, std::uint32_t n,
   auto HostAlloc = [&](auto** p, std::size_t count, std::vector<void*>* list) {
     return measure != nullptr || hy4_flash::HostAlloc(p, count, list);
   };
+  const std::uint32_t engram_row_bytes =
+      engram_exl3_k_ > 0
+          ? (1U + c.engram_dim * static_cast<std::uint32_t>(engram_exl3_k_) / 16U) *
+                2U
+          : c.engram_dim;
   const bool ok =
       Dev(&s.tokens, [&](std::size_t n) { return n; }) &&
       Dev(&s.pos, [&](std::size_t n) { return n; }) &&
@@ -301,14 +346,23 @@ bool Model::AllocScratchRows(Scratch& s, std::uint32_t n,
       HostAlloc(&s.groups_host, n, owned) &&
       HostAlloc(&s.group_pos_host, n, owned) &&
       HostAlloc(&s.group_hw_host, 2 * n, owned) &&
-      HostAlloc(&s.engram_host, std::size_t{modules} * n * cols * c.engram_dim,
+      HostAlloc(&s.engram_host, std::size_t{modules} * n * cols * engram_row_bytes,
                 owned) &&
+      (engram_exl3_k_ == 0 ||
+       HostAlloc(&s.engram_f32_host,
+                 std::size_t{modules} * n * cols * c.engram_dim, owned)) &&
       HostAlloc(&s.engram_valid_host, std::size_t{modules} * n * cols, owned) &&
       HostAlloc(&s.engram_any_host, std::size_t{modules} * n, owned) &&
-      Dev(&s.engram_rows,
-          [&](std::size_t n) {
-            return std::size_t{modules} * n * cols * c.engram_dim;
-          }) &&
+      (engram_exl3_k_ > 0 ||
+       Dev(&s.engram_rows,
+           [&](std::size_t n) {
+             return std::size_t{modules} * n * cols * c.engram_dim;
+           })) &&
+      (engram_exl3_k_ == 0 ||
+       Dev(&s.engram_f32_rows,
+           [&](std::size_t n) {
+             return std::size_t{modules} * n * cols * c.engram_dim;
+           })) &&
       Dev(&s.engram_valid,
           [&](std::size_t n) { return std::size_t{modules} * n * cols; }) &&
       Dev(&s.engram_any,
@@ -419,6 +473,32 @@ bool Model::AllocScratch(std::string* error) {
   if (!DeviceAlloc(&gemv, hy4_gemv_scratch_bytes(), owned))
     return Fail(error, "hy4: gemv scratch allocation failed");
   gemv_scratch_ = gemv;
+  // Allocate shared EXL3 scratch when any weight uses EXL3.
+  bool has_exl3 = weights_.output.type == kTypeExl3;
+  for (const Layer& l : weights_.layers) {
+    if (l.wq_a.type == kTypeExl3 || l.wq_b.type == kTypeExl3 ||
+        l.wkv_a.type == kTypeExl3 || l.wo.type == kTypeExl3 ||
+        l.attn_gate.type == kTypeExl3 || l.ffn_gate.type == kTypeExl3 ||
+        l.gate_exps.type == kTypeExl3 || l.routed_down.type == kTypeExl3 ||
+        l.gate_shexp.type == kTypeExl3) {
+      has_exl3 = true;
+      break;
+    }
+  }
+  if (has_exl3) {
+    constexpr std::size_t kXhElems = std::size_t{16} << 20;
+    constexpr std::size_t kPartialElems = std::size_t{16} << 20;
+    constexpr std::size_t kDoneElems = std::size_t{1} << 16;
+    __half* xh = nullptr;
+    float* partial = nullptr;
+    unsigned* done = nullptr;
+    if (!DeviceAlloc(&xh, kXhElems, owned) ||
+        !DeviceAlloc(&partial, kPartialElems, owned) ||
+        !DeviceAlloc(&done, kDoneElems, owned)) {
+      return Fail(error, "hy4: EXL3 scratch allocation failed");
+    }
+    exl3_scratch_ = {xh, kXhElems, partial, kPartialElems, done, kDoneElems};
+  }
   std::uint8_t* sample_scratch = nullptr;
   hy4_sample_result* sample_out = nullptr;
   const std::uint32_t mask_words = (config_.n_vocab + 31) / 32;
@@ -1109,7 +1189,8 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
   const Weights& w = m.weights_;
   hipStream_t st = m.stream_;
   const bool prompt = first.prompt_pass_;
-  const Exec ex{st, m.blas_, prompt, m.gemv_scratch_};
+  const Exec ex{st, m.blas_, prompt, m.gemv_scratch_,
+                m.exl3_scratch_.xh ? &m.exl3_scratch_ : nullptr};
   // Each part's rows follow the previous part's.
   std::vector<Rows> rows;
   std::uint32_t n = 0;
@@ -1213,9 +1294,13 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
       s.engram_any_host[e * n + i] = any > 0.0f ? 1.0f : 0.0f;
     }
     // A decode pass's rows go before a paused prompt pass's queued reads.
+    const std::uint32_t engram_row_bytes =
+        m.engram_exl3_k_ > 0
+            ? (1U + c.engram_dim * static_cast<std::uint32_t>(m.engram_exl3_k_) / 16U) * 2U
+            : c.engram_dim;
     gathers.push_back(m.Engram().Start(
         std::span(engram_ids).subspan(at, std::size_t{n} * cols),
-        s.engram_host + at * c.engram_dim, !prompt));
+        s.engram_host + at * engram_row_bytes, !prompt));
   }
   const auto engram_ready = [&](std::uint32_t e) -> hipError_t {
     const auto g0 = std::chrono::steady_clock::now();
@@ -1227,10 +1312,35 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
     if (!read)
       return hipErrorFileNotFound;
     const std::size_t rows = std::size_t{e} * n * cols;
-    hipError_t rc = hipMemcpyAsync(s.engram_rows + rows * c.engram_dim,
-                                   s.engram_host + rows * c.engram_dim,
-                                   std::size_t{n} * cols * c.engram_dim,
-                                   hipMemcpyHostToDevice, st);
+    hipError_t rc = hipSuccess;
+    if (m.engram_exl3_k_ > 0) {
+      const std::uint32_t row_words =
+          1U + c.engram_dim * static_cast<std::uint32_t>(m.engram_exl3_k_) / 16U;
+      const auto* raw = reinterpret_cast<const std::uint16_t*>(
+          s.engram_host + rows * row_words * 2U);
+      float* dst = s.engram_f32_host + rows * c.engram_dim;
+      const std::uint16_t* mod_bias =
+          m.engram_exl3_bias_.empty()
+              ? nullptr
+              : m.engram_exl3_bias_.data() + std::size_t{e} * cols * c.engram_dim;
+      for (std::uint32_t t = 0; t < n; ++t) {
+        for (std::uint32_t col = 0; col < cols; ++col) {
+          const std::size_t idx = std::size_t{t} * cols + col;
+          const std::uint16_t* b =
+              mod_bias ? mod_bias + std::size_t{col} * c.engram_dim : nullptr;
+          exl3::DecodeRingRow(raw + idx * row_words, m.engram_exl3_k_,
+                              c.engram_dim, b, dst + idx * c.engram_dim);
+        }
+      }
+      rc = hipMemcpyAsync(s.engram_f32_rows + rows * c.engram_dim, dst,
+                          std::size_t{n} * cols * c.engram_dim * sizeof(float),
+                          hipMemcpyHostToDevice, st);
+    } else {
+      rc = hipMemcpyAsync(s.engram_rows + rows * c.engram_dim,
+                          s.engram_host + rows * c.engram_dim,
+                          std::size_t{n} * cols * c.engram_dim,
+                          hipMemcpyHostToDevice, st);
+    }
     if (rc == hipSuccess)
       rc = hipMemcpyAsync(s.engram_valid + rows, s.engram_valid_host + rows,
                           std::size_t{n} * cols * sizeof(float),
@@ -1285,7 +1395,7 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
   // m % 16 == 0).
   auto reads_f32 = [&](const Tensor& t) {
     const bool quantized = t.type == HY4_TYPE_Q8_0 || t.type == HY4_TYPE_Q4_K ||
-                           t.type == HY4_TYPE_Q6_K;
+                           t.type == HY4_TYPE_Q6_K || t.type == kTypeExl3;
     return !quantized || t.dims.size() < 2 || c.n_embd % 256 != 0 ||
            t.dims[1] % 16 != 0;
   };
@@ -1307,8 +1417,19 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
     if (e >= 0) {
       HY4_CHECK(engram_ready(static_cast<std::uint32_t>(e)));
       const std::uint32_t width = cols * c.engram_dim;
-      HY4_CHECK(hy4_engram_rows(s.engram_rows + std::size_t(e) * n * width, s.engram_valid + std::size_t(e) * n * cols,
-                                l.engram_lookup_norm.f32(), s.engram_normed, n, cols, c.engram_dim, kEngramEps, st));
+      if (m.engram_exl3_k_ > 0) {
+        HY4_CHECK(hy4_engram_rows_f32(
+            s.engram_f32_rows + std::size_t(e) * n * width,
+            s.engram_valid + std::size_t(e) * n * cols,
+            l.engram_lookup_norm.f32(), s.engram_normed, n, cols, c.engram_dim,
+            kEngramEps, st));
+      } else {
+        HY4_CHECK(hy4_engram_rows(
+            s.engram_rows + std::size_t(e) * n * width,
+            s.engram_valid + std::size_t(e) * n * cols,
+            l.engram_lookup_norm.f32(), s.engram_normed, n, cols, c.engram_dim,
+            kEngramEps, st));
+      }
       if (!MatVec(l.engram_kv, s.engram_normed, s.engram_kv, (c.hc + 1) * c.n_embd, width, n, ex, error)) {
         return false;
       }
@@ -1526,7 +1647,8 @@ bool Session::Attention(std::span<const Rows> parts, std::uint32_t il,
   const Layer& l = m.weights_.layers[il];
   Model::Scratch& s = *first.scratch_;
   hipStream_t st = m.stream_;
-  const Exec ex{st, m.blas_, first.prompt_pass_, m.gemv_scratch_};
+  const Exec ex{st, m.blas_, first.prompt_pass_, m.gemv_scratch_,
+                m.exl3_scratch_.xh ? &m.exl3_scratch_ : nullptr};
   const bool batched = n > Model::kVecMax || first.prompt_pass_;
   const std::uint32_t heads = c.n_head[il];
   const std::uint32_t dk = c.kv_lora + c.n_rot;
@@ -1600,14 +1722,20 @@ bool Session::Attention(std::span<const Rows> parts, std::uint32_t il,
                 error, cur_half))
       return false;
     if (l.wo.type != HY4_TYPE_Q8_0 && l.wo.type != HY4_TYPE_Q4_K &&
-        l.wo.type != HY4_TYPE_Q6_K)
-      return Fail(error, "hy4: wo must be Q8_0, Q4_K or Q6_K");
+        l.wo.type != HY4_TYPE_Q6_K && l.wo.type != kTypeExl3)
+      return Fail(error, "hy4: wo must be Q8_0, Q4_K, Q6_K or EXL3");
     auto* attv_half = reinterpret_cast<std::uint16_t*>(s.attv);
     HY4_CHECK(hy4_f16_dense_gated(
         l.wv_b.type, l.wv_b.data, att_half, attv_half, c.head_v, n, c.kv_lora,
         heads, HY4_F16_X_HALF | HY4_F16_OUT_HALF, s.gate, st));
-    HY4_CHECK(hy4_f16_dense(l.wo.type, l.wo.data, attv_half, s.y, c.n_embd, n,
-                            heads * c.head_v, 1, HY4_F16_X_HALF, st));
+    if (l.wo.type == kTypeExl3) {
+      if (!DenseF16(l.wo, attv_half, s.y, c.n_embd, heads * c.head_v, n,
+                    HY4_F16_X_HALF, ex, error))
+        return false;
+    } else {
+      HY4_CHECK(hy4_f16_dense(l.wo.type, l.wo.data, attv_half, s.y, c.n_embd, n,
+                              heads * c.head_v, 1, HY4_F16_X_HALF, st));
+    }
   } else {
     HY4_CHECK(hy4_gemv_q8_0_grouped(
         l.wv_b.data, s.att, s.attv, c.head_v, c.kv_lora, heads, n,
@@ -1694,7 +1822,8 @@ bool Session::IndexerProject(std::span<const Rows> parts, std::uint32_t il,
   const Layer& l = m.weights_.layers[il];
   Model::Scratch& s = *first.scratch_;
   hipStream_t st = m.stream_;
-  const Exec ex{st, m.blas_, first.prompt_pass_, m.gemv_scratch_};
+  const Exec ex{st, m.blas_, first.prompt_pass_, m.gemv_scratch_,
+                m.exl3_scratch_.xh ? &m.exl3_scratch_ : nullptr};
   const std::uint32_t d = c.idx_dim;
   const float base = c.rope_base;  // indexer layers are the sparse ones
 
@@ -1796,12 +1925,13 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
   const Layer& l = m.weights_.layers[il];
   Model::Scratch& s = *scratch_;
   hipStream_t st = m.stream_;
-  const Exec ex{st, m.blas_, prompt_pass_, m.gemv_scratch_};
+  const Exec ex{st, m.blas_, prompt_pass_, m.gemv_scratch_,
+                m.exl3_scratch_.xh ? &m.exl3_scratch_ : nullptr};
   const bool batched = n > Model::kVecMax || prompt_pass_;
   const std::uint16_t* cur_half = batched ? s.cur_half : nullptr;
   const auto f16_quant = [](const Tensor& w, std::uint32_t m, std::uint32_t k) {
     return (w.type == HY4_TYPE_Q8_0 || w.type == HY4_TYPE_Q4_K ||
-            w.type == HY4_TYPE_Q6_K) &&
+            w.type == HY4_TYPE_Q6_K || w.type == kTypeExl3) &&
            k % 256 == 0 && m % 16 == 0 && w.dims.size() >= 2 &&
            w.dims[0] == k && w.dims[1] == m;
   };
@@ -1867,8 +1997,6 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
                   HY4_F16_X_HALF | HY4_F16_OUT_HALF, ex, error))
       return false;
     if (l.gate_exps.type != l.up_exps.type) return Fail(error, "hy4: gate and up experts differ in type");
-    // Build the routed plan directly on GPU (eliminates D2H + sync + H2D per
-    // MoE layer during prefill).
     const std::uint32_t slots = n * used;
     std::int32_t* d_rows = s.route_plan;
     std::int32_t* d_bounds = d_rows + slots;
@@ -1876,16 +2004,52 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
     const std::uint32_t max_tiles = hy4_f16_routed_max_tiles(slots, c.n_expert);
     HY4_CHECK(hy4_f16_routed_plan_gpu(s.ids, slots, c.n_expert, d_rows,
                                       d_bounds, d_tiles, max_tiles, st));
-    // Gate and up with SwiGLU into FP16 rows (in ffn_c), then down.
     auto* mid = reinterpret_cast<std::uint16_t*>(s.ffn_c);
-    HY4_CHECK(hy4_f16_routed(l.gate_exps.type, l.gate_exps.data, l.up_exps.data,
-                             ExpertBytes(l.gate_exps), latent, used, d_rows,
-                             d_bounds, d_tiles, max_tiles, s.route_w,
-                             c.swiglu_clamp[il], mid, f, c.n_latent, st));
-    HY4_CHECK(hy4_f16_routed(l.down_exps.type, l.down_exps.data, nullptr,
-                             ExpertBytes(l.down_exps), mid, 1, d_rows, d_bounds,
-                             d_tiles, max_tiles, nullptr, 0.0f, s.ffn_a,
-                             c.n_latent, f, st));
+    if (l.gate_exps.type == kTypeExl3) {
+      if (!ex.exl3_scratch || l.down_exps.type != kTypeExl3)
+        return Fail(error, "hy4: EXL3 routed prefill requires EXL3 down_exps and scratch");
+      exl3::rocm::Exl3GemmRoute gate_route{d_tiles, max_tiles, d_bounds,
+                                            d_rows, d_rows, used};
+      exl3::rocm::Exl3GemmOut gate_out{};
+      gate_out.x_half = reinterpret_cast<const __half*>(latent);
+      gate_out.fused_input = true;
+      exl3::rocm::Exl3GemmOut up_out{};
+      up_out.x_half = reinterpret_cast<const __half*>(latent);
+      up_out.y_half = reinterpret_cast<__half*>(mid);
+      up_out.gate = s.ffn_a;
+      up_out.fused_input = true;
+      up_out.next_suh = l.down_exps.exl3.suh;
+      up_out.route_w = s.route_w;
+      up_out.swiglu_clamp = c.swiglu_clamp[il];
+      if (!exl3::rocm::Exl3LinearGemm(l.gate_exps.exl3, nullptr, c.n_latent, 1,
+                                      nullptr, slots, s.ffn_a, f, slots,
+                                      gate_route, *ex.exl3_scratch, st,
+                                      gate_out) ||
+          !exl3::rocm::Exl3LinearGemm(l.up_exps.exl3, nullptr, c.n_latent, 1,
+                                      nullptr, slots, nullptr, f, slots,
+                                      gate_route, *ex.exl3_scratch, st, up_out))
+        return Fail(error, "hy4: EXL3 routed gate/up GEMM failed");
+      exl3::rocm::Exl3GemmRoute down_route{d_tiles, max_tiles, d_bounds, d_rows,
+                                            d_rows, 1};
+      exl3::rocm::Exl3GemmOut down_out{};
+      down_out.x_half = reinterpret_cast<const __half*>(mid);
+      down_out.x_transformed = true;
+      if (!exl3::rocm::Exl3LinearGemm(l.down_exps.exl3, nullptr, f, 1, nullptr,
+                                      slots, s.ffn_a, c.n_latent, slots,
+                                      down_route, *ex.exl3_scratch, st,
+                                      down_out))
+        return Fail(error, "hy4: EXL3 routed down GEMM failed");
+    } else {
+      // Gate and up with SwiGLU into FP16 rows (in ffn_c), then down.
+      HY4_CHECK(hy4_f16_routed(l.gate_exps.type, l.gate_exps.data, l.up_exps.data,
+                               ExpertBytes(l.gate_exps), latent, used, d_rows,
+                               d_bounds, d_tiles, max_tiles, s.route_w,
+                               c.swiglu_clamp[il], mid, f, c.n_latent, st));
+      HY4_CHECK(hy4_f16_routed(l.down_exps.type, l.down_exps.data, nullptr,
+                               ExpertBytes(l.down_exps), mid, 1, d_rows, d_bounds,
+                               d_tiles, max_tiles, nullptr, 0.0f, s.ffn_a,
+                               c.n_latent, f, st));
+    }
     if (f16_quant(l.routed_up, c.n_embd, c.n_latent)) {
       auto* moe_half = reinterpret_cast<std::uint16_t*>(s.moe);
       HY4_CHECK(hy4_sum_slots_half(s.ffn_a, moe_half, n, used, c.n_latent, st));
@@ -1904,6 +2068,25 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
   if (!MatVec(l.routed_down, s.cur, s.latent, c.n_latent, c.n_embd, n, ex,
               error))
     return false;
+  if (l.gate_exps.type == kTypeExl3) {
+    if (!ex.exl3_scratch || l.up_exps.type != kTypeExl3 ||
+        l.down_exps.type != kTypeExl3)
+      return Fail(error, "hy4: EXL3 decode experts require EXL3 gate/up/down");
+    const std::uint32_t slots = n * used;
+    if (!exl3::rocm::Exl3LinearPair(l.gate_exps.exl3, l.up_exps.exl3, s.latent,
+                                    c.n_latent, used, s.ids, s.ffn_a, s.ffn_b,
+                                    f, slots, *ex.exl3_scratch, st))
+      return Fail(error, "hy4: EXL3 routed gate/up GEMV failed");
+    HY4_CHECK(hy4_swiglu(s.ffn_a, s.ffn_b, s.route_w, s.ffn_c, slots, f,
+                         c.swiglu_clamp[il], st));
+    if (!exl3::rocm::Exl3Linear(l.down_exps.exl3, s.ffn_c, f, 1, s.ids,
+                                s.ffn_a, c.n_latent, slots, *ex.exl3_scratch,
+                                st))
+      return Fail(error, "hy4: EXL3 routed down GEMV failed");
+    HY4_CHECK(hy4_sum_slots(s.ffn_a, s.moe, n, used, c.n_latent, st));
+    return MatVecAdd(l.routed_up, s.moe, s.shared, s.y, c.n_embd, c.n_latent, n,
+                     ex, error);
+  }
   // FP32 expert GEMVs: SwiGLU(gate, up) times the route weight, then down.
   // A verify pass reads each expert's rows once and gives every slot the
   // bits of one-token decoding.

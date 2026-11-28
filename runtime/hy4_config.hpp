@@ -11,6 +11,10 @@
 
 namespace gufo::models::hy4_flash {
 
+namespace exl3 {
+class Pack;
+}  // namespace exl3
+
 struct Config {
   /// Transformer layers this engine loads and runs: `block_count` without the
   /// draft layers that follow the backbone (n_nextn).
@@ -73,6 +77,11 @@ struct Config {
 /// run this artifact. `error` is optional.
 [[nodiscard]] bool ReadConfig(const core::GgufReader& r, Config* c,
                               std::string* error);
+
+/// Reads the `hy_v4_flash` configuration from an EXL3 safetensors pack
+/// (`config.json` plus the Engram hash tables in the pack).
+[[nodiscard]] bool ReadConfigFromExl3(const exl3::Pack& pack, Config* c,
+                                      std::string* error);
 
 /// The tensors of the backbone and of the model around it, which the loader
 /// uploads. The draft layers' tensors (6.97 GiB of the Xylolabs trunk) are

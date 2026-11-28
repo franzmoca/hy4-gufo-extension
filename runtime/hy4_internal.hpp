@@ -2,11 +2,19 @@
 #define HY4FLASH_RUNTIME_HY4_INTERNAL_HPP_
 
 #include <cstdint>
+#include <gufo/ext/gguf_reader.hpp>
+#include <memory>
 #include <string>
 
+#include "exl3/pack.hpp"
 #include "runtime/hy4_runtime.hpp"
 
 namespace gufo::models::hy4_flash {
+
+struct Model::Shards {
+  std::unique_ptr<core::GgufReader> trunk;  // every GGUF shard, mapped
+  std::unique_ptr<exl3::Pack> exl3_pack;    // mapped EXL3 safetensors files
+};
 
 /// Device scratch for one evaluation of up to Model::MaxChunk() tokens.
 struct Model::Scratch {
@@ -35,10 +43,12 @@ struct Model::Scratch {
   // The pass takes the batched (prompt) kernels.
   bool batched = false;
   // Engram rows: pinned host staging and device copies.
-  std::uint8_t* engram_host = nullptr;  // [modules][chunk][cols][d]
+  std::uint8_t* engram_host = nullptr;  // [modules][chunk][cols][row_bytes]
+  float* engram_f32_host = nullptr;     // [modules][chunk][cols][d] (EXL3)
   float* engram_valid_host = nullptr;   // [modules][chunk][cols]
   float* engram_any_host = nullptr;     // [modules][chunk]
   std::uint8_t* engram_rows = nullptr;
+  float* engram_f32_rows = nullptr;     // [modules][chunk][cols][d] (EXL3)
   float* engram_valid = nullptr;
   float* engram_any = nullptr;
   float* engram_normed = nullptr;  // [chunk][cols * d]
@@ -92,6 +102,7 @@ struct Exec {
   void* blas_handle;
   bool prompt = false;  // a prompt pass: GEMMs at any token count
   void* gemv_scratch = nullptr;  // the stream's hy4_gemv scratch
+  const exl3::rocm::Exl3Scratch* exl3_scratch = nullptr;
 };
 
 /// y[t] = W x[t] for any weight type the model uses (n tokens, W [m][k]):

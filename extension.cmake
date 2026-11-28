@@ -5,6 +5,8 @@ gufo_extension_target(
   NAME gufo_hy4flash
   SOURCES
     chat_template.cpp
+    exl3/pack.cpp
+    exl3/reference.cpp
     extension.cpp
     probe.cpp
     runtime/hy4_config.cpp
@@ -61,6 +63,7 @@ gufo_extension_target(
   NAME gufo_hy4flash_hip
   SOURCES
     runtime/hy4_engram.cpp
+    runtime/hy4_exl3_loader.cpp
     runtime/hy4_model.cpp
     runtime/hy4_dfly.cpp
     runtime/hy4_forward.cpp
@@ -80,6 +83,7 @@ gufo_extension_target(
 if(TARGET gufo_hy4flash_hip)
   gufo_extension_hip_sources(gufo_hy4flash_hip
     SOURCES
+      exl3/rocm/exl3.hip.cpp
       kernels/rocm/hy4_f16_mm.hip.cpp
       kernels/rocm/hy4_gemv.hip.cpp
       kernels/rocm/hy4_kernels.hip.cpp
@@ -173,8 +177,28 @@ _hy4flash_test(kernels "hip;gpu;gfx1151"
   LINK_LIBRARIES gufo_hy4flash_hip gufo_hy4flash_mmq gufo_ext_hip)
 _hy4flash_test(vision_kernels "hip;gpu;gfx1151"
   LINK_LIBRARIES gufo_hy4flash_hip gufo_ext_hip)
+_hy4flash_test(exl3_format "cpu;exl3"
+  LINK_LIBRARIES gufo_hy4flash gufo_ext_core)
+_hy4flash_test(exl3_pack "cpu;exl3;loader"
+  LINK_LIBRARIES gufo_hy4flash gufo_ext_core)
+
+gufo_extension_target(
+  NAME hy4flash_exl3_ops_test
+  SOURCES tests/exl3_ops_test.cpp
+  LINK_LIBRARIES gufo_hy4flash_hip gufo_hy4flash gufo_ext_hip gufo_ext_runtime
+)
+if(TARGET hy4flash_exl3_ops_test)
+  gufo_extension_hip_sources(hy4flash_exl3_ops_test
+    SOURCES tests/exl3_swiglu.hip.cpp)
+  add_test(NAME hy4flash.exl3_ops COMMAND hy4flash_exl3_ops_test)
+  set_tests_properties(hy4flash.exl3_ops PROPERTIES
+    LABELS "hy4flash;hip;gpu;gfx1151;exl3" SKIP_RETURN_CODE 77)
+  add_dependencies(hy4flash_tests hy4flash_exl3_ops_test)
+endif()
 
 install(FILES
   "${GUFO_EXTENSION_BUILD_ROOT}/LICENSE"
   "${GUFO_EXTENSION_BUILD_ROOT}/LICENSES/gufo.txt"
+  "${GUFO_EXTENSION_BUILD_ROOT}/LICENSES/crucible.txt"
+  "${GUFO_EXTENSION_BUILD_ROOT}/LICENSES/exllamav3.txt"
   DESTINATION share/licenses/gufo/extensions/hy4flash)

@@ -8,7 +8,10 @@
 #include <algorithm>
 #include <climits>
 #include <cstring>
+#include <fstream>
+#include <gufo/ext/json.hpp>
 #include <optional>
+#include <sstream>
 #include <unordered_set>
 #include <utility>
 #include <variant>
@@ -300,6 +303,162 @@ std::unique_ptr<Tokenizer> Tokenizer::Load(const core::GgufReader& reader,
          }) {
       if (!t->IsSpecial(t->Find(required))) {
         return fail("hy4: GGUF is missing required special token " +
+                    std::string(required));
+      }
+    }
+  }
+  return t;
+}
+
+std::unique_ptr<Tokenizer> Tokenizer::LoadFromDirectory(
+    const std::filesystem::path& directory, std::string* error,
+    bool canonicalize_specials) {
+  auto fail = [&](const std::string& msg) -> std::unique_ptr<Tokenizer> {
+    if (error) *error = msg;
+    return nullptr;
+  };
+  auto read_text = [](const std::filesystem::path& p) -> std::string {
+    std::ifstream in(p, std::ios::binary);
+    if (!in) return {};
+    std::ostringstream s;
+    s << in.rdbuf();
+    return s.str();
+  };
+  const std::string tok_text = read_text(directory / "tokenizer.json");
+  if (tok_text.empty()) {
+    return fail("hy4: missing tokenizer.json in " + directory.string());
+  }
+  json::Value root;
+  try {
+    root = json::parse(tok_text);
+  } catch (const std::exception& e) {
+    return fail(std::string("hy4: invalid tokenizer.json: ") + e.what());
+  }
+  const json::Value* model = root.find("model");
+  const json::Value* vocab = model ? model->find("vocab") : nullptr;
+  const json::Value* merges = model ? model->find("merges") : nullptr;
+  if (!vocab || !vocab->is_object() || !merges || !merges->is_array()) {
+    return fail("hy4: tokenizer.json missing model.vocab or model.merges");
+  }
+  std::size_t max_id = 0;
+  for (const auto& [piece, val] : vocab->members()) {
+    (void)piece;
+    max_id = std::max(max_id, val.as_size());
+  }
+  const json::Value* added = root.find("added_tokens");
+  if (added && added->is_array()) {
+    for (const auto& item : added->items()) {
+      max_id = std::max(max_id, item.member_size("id"));
+    }
+  }
+  std::unique_ptr<Tokenizer> t(new Tokenizer());
+  t->tokens_.resize(max_id + 1);
+  std::vector<bool> is_special(max_id + 1, false);
+  for (const auto& [piece, val] : vocab->members()) {
+    t->tokens_[val.as_size()] = piece;
+  }
+  if (added && added->is_array()) {
+    for (const auto& item : added->items()) {
+      const std::size_t id = item.member_size("id");
+      const std::string content = item.member_str("content");
+      if (id < t->tokens_.size() && !content.empty()) {
+        t->tokens_[id] = content;
+        is_special[id] = true;
+      }
+    }
+  }
+  t->bos_ = 120000;
+  t->eos_ = 120025;
+  const std::string cfg_text = read_text(directory / "config.json");
+  if (!cfg_text.empty()) {
+    try {
+      const auto cfg = json::parse(cfg_text);
+      const json::Value* tc = cfg.find("text_config");
+      const json::Value& src = (tc && tc->is_object()) ? *tc : cfg;
+      if (const auto* b = src.find("bos_token_id"); b && !b->is_null())
+        t->bos_ = static_cast<std::int32_t>(b->as_size());
+      if (const auto* e = src.find("eos_token_id"); e && !e->is_null())
+        t->eos_ = static_cast<std::int32_t>(e->as_size());
+    } catch (const std::exception&) {
+    }
+  }
+  if (canonicalize_specials) {
+    std::optional<std::string> suffix;
+    if (t->bos_ >= 0 && static_cast<std::size_t>(t->bos_) < t->tokens_.size() &&
+        is_special[static_cast<std::size_t>(t->bos_)]) {
+      suffix = StartSuffix(t->tokens_[static_cast<std::size_t>(t->bos_)]);
+    }
+    for (std::size_t i = 0; !suffix && i < t->tokens_.size(); ++i) {
+      if (is_special[i]) suffix = StartSuffix(t->tokens_[i]);
+    }
+    if (!suffix) {
+      return fail("hy4: tokenizer.json has no <｜hy_start…｜> special token");
+    }
+    if (*suffix != kCanonicalSuffix) {
+      std::unordered_map<std::string, std::string> rewrites;
+      for (const auto& entry : kSuffixedTokens) {
+        std::string from;
+        from.append(entry.prefix).append(*suffix).append(entry.tail);
+        std::string to;
+        to.append(entry.prefix).append(kCanonicalSuffix).append(entry.tail);
+        rewrites.emplace(std::move(from), std::move(to));
+      }
+      for (std::size_t i = 0; i < t->tokens_.size(); ++i) {
+        if (!is_special[i]) continue;
+        if (const auto it = rewrites.find(t->tokens_[i]); it != rewrites.end())
+          t->tokens_[i] = it->second;
+      }
+    }
+  }
+  t->special_.assign(t->tokens_.size(), false);
+  t->token_to_id_.reserve(t->tokens_.size());
+  t->specials_by_byte_.resize(256);
+  for (std::size_t i = 0; i < t->tokens_.size(); ++i) {
+    const auto id = static_cast<std::int32_t>(i);
+    if (!t->tokens_[i].empty()) t->token_to_id_.emplace(t->tokens_[i], id);
+    if (is_special[i] && !t->tokens_[i].empty()) {
+      t->special_[i] = true;
+      t->specials_by_byte_[static_cast<std::uint8_t>(t->tokens_[i][0])]
+          .push_back(id);
+    }
+  }
+  for (auto& list : t->specials_by_byte_) {
+    std::stable_sort(list.begin(), list.end(),
+                     [&](std::int32_t a, std::int32_t b) {
+                       return t->tokens_[a].size() > t->tokens_[b].size();
+                     });
+  }
+  t->merge_rank_.reserve(merges->size());
+  std::int32_t rank = 0;
+  for (const auto& m : merges->items()) {
+    if (m.is_string()) {
+      t->merge_rank_.emplace(m.str(), rank++);
+    } else if (m.is_array() && m.size() == 2) {
+      t->merge_rank_.emplace(m.items()[0].str() + " " + m.items()[1].str(),
+                             rank++);
+    }
+  }
+  if (canonicalize_specials) {
+    for (const std::string_view required : {
+             Hy4Tokens::kStart,
+             Hy4Tokens::kMiddle,
+             Hy4Tokens::kEnd,
+             Hy4Tokens::kReasoningMode,
+             Hy4Tokens::kThinkOpen,
+             Hy4Tokens::kThinkClose,
+             Hy4Tokens::kCallsOpen,
+             Hy4Tokens::kCallsClose,
+             Hy4Tokens::kCallOpen,
+             Hy4Tokens::kCallClose,
+             Hy4Tokens::kKeyOpen,
+             Hy4Tokens::kKeyClose,
+             Hy4Tokens::kValueOpen,
+             Hy4Tokens::kValueClose,
+             Hy4Tokens::kResponseOpen,
+             Hy4Tokens::kResponseClose,
+         }) {
+      if (!t->IsSpecial(t->Find(required))) {
+        return fail("hy4: tokenizer.json is missing required special token " +
                     std::string(required));
       }
     }

@@ -26,6 +26,7 @@
 
 #include "chat_template.hpp"
 #include "continuation_adapter.hpp"
+#include "exl3/pack.hpp"
 #include "prompt_lookup.hpp"
 #include "runtime/hy4_dfly.hpp"
 #include "runtime/hy4_queued_draw.hpp"
@@ -1216,27 +1217,43 @@ std::shared_ptr<ext::TextModelRunner> CreateHy4TextRunner(const ext::TextRunnerO
     set_error("HTTP session count must be at least one");
     return nullptr;
   }
+  const bool is_exl3 = exl3::IsHy4FlashExl3Pack(options.model_path);
   std::shared_ptr<const core::GgufReader> reader = options.reader;
-  if (!reader) {
-    std::string load_error;
-    auto owner = core::GgufReader::OpenFile(options.model_path, &load_error, {.allow_unsized_tensors = true});
-    if (!owner) {
-      set_error("Failed to open GGUF: " + load_error);
+  std::string load_error;
+  std::unique_ptr<Tokenizer> tokenizer;
+  std::uint32_t max_context = options.max_context;
+  if (is_exl3) {
+    tokenizer = Tokenizer::LoadFromDirectory(options.model_path, &load_error);
+    if (!tokenizer) {
+      set_error("Hy4 EXL3 tokenizer: " + load_error);
       return nullptr;
     }
-    reader = std::shared_ptr<const core::GgufReader>(std::move(owner));
-  }
-  std::string load_error;
-  auto tokenizer = Tokenizer::Load(*reader, &load_error);
-  if (!tokenizer) {
-    set_error("Hy4 tokenizer: " + load_error);
-    return nullptr;
-  }
-  std::uint32_t max_context = options.max_context;
-  if (max_context == 0) {
-    const std::uint64_t native = reader->GetMetadataUint64("hy_v4_flash.context_length").value_or(0);
-    max_context = static_cast<std::uint32_t>(std::min<std::uint64_t>(native ? native : kDefaultContext,
-                                                                     kDefaultContext));
+    if (max_context == 0) {
+      const std::uint64_t native = exl3::PackContextLength(options.model_path);
+      max_context = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+          native ? native : kDefaultContext, kDefaultContext));
+    }
+  } else {
+    if (!reader) {
+      auto owner = core::GgufReader::OpenFile(options.model_path, &load_error,
+                                              {.allow_unsized_tensors = true});
+      if (!owner) {
+        set_error("Failed to open GGUF: " + load_error);
+        return nullptr;
+      }
+      reader = std::shared_ptr<const core::GgufReader>(std::move(owner));
+    }
+    tokenizer = Tokenizer::Load(*reader, &load_error);
+    if (!tokenizer) {
+      set_error("Hy4 tokenizer: " + load_error);
+      return nullptr;
+    }
+    if (max_context == 0) {
+      const std::uint64_t native =
+          reader->GetMetadataUint64("hy_v4_flash.context_length").value_or(0);
+      max_context = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+          native ? native : kDefaultContext, kDefaultContext));
+    }
   }
   if (max_context < 2) {
     set_error("Hy4 context must hold at least two tokens");
@@ -1268,7 +1285,8 @@ std::shared_ptr<ext::TextModelRunner> CreateHy4TextRunner(const ext::TextRunnerO
     std::error_code ec;
     std::vector<std::filesystem::path> found;
     const auto directory =
-        std::filesystem::path(options.model_path).parent_path();
+        is_exl3 ? std::filesystem::path(options.model_path)
+                : std::filesystem::path(options.model_path).parent_path();
     for (const auto& entry : std::filesystem::directory_iterator(
              directory.empty() ? "." : directory, ec)) {
       const auto name = entry.path().filename().string();
@@ -1304,9 +1322,13 @@ std::shared_ptr<ext::TextModelRunner> CreateHy4TextRunner(const ext::TextRunnerO
   std::string model_fingerprint = options.disk_cache.model_artifact_fingerprint;
   try {
     if (!options.disk_cache.directory.empty() && model_fingerprint.empty()) {
-      model_fingerprint = core::GgufIdentityHex(*reader);
+      model_fingerprint =
+          is_exl3 ? model->Exl3Identity() : core::GgufIdentityHex(*reader);
     }
-    const std::string name(reader->GetMetadataString("general.name").value_or("Hy4 Flash"));
+    const std::string name(
+        is_exl3 ? std::string("Hy4 Flash EXL3")
+                : std::string(reader->GetMetadataString("general.name")
+                                  .value_or("Hy4 Flash")));
     server::Logger::Info("loader", "event=hy4_loaded resident_bytes=" + std::to_string(model->ResidentBytes()) +
                                        " context=" + std::to_string(max_context));
     return std::make_shared<Hy4TextRunner>(
