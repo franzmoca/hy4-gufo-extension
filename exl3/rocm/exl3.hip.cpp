@@ -730,9 +730,10 @@ int Splits(const Exl3Weights& w, bool experts) {
 using v16h = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
 using v8f = __attribute__((__vector_size__(8 * sizeof(float)))) float;
 
-constexpr int kGemmWaves = 8;    // 16-column blocks: 128 output columns
-constexpr int kFusedWaves = 16;  // fused-input GEMM: 512 output columns (3x512 = 1536)
-constexpr int kGemmTiles = 8;    // fused: 16-row token tiles, 128 rows
+constexpr int kGemmWaves = 8;  // 16-column blocks: 128 output columns
+constexpr int kFusedWaves =
+    16;  // fused-input GEMM: 512 output columns (3x512 = 1536)
+constexpr int kGemmTiles = 8;  // fused: 16-row token tiles, 128 rows
 // Transformed-input and scratch GEMMs: 128 rows. Transformed-input blocks
 // (down) give each wave two column blocks, so each LDS B fragment feeds two
 // WMMAs: one block per wave at 256 rows waits on its B fragments.
@@ -1752,10 +1753,10 @@ bool Exl3LinearGemm(const Exl3Weights& w, const float* x, std::uint32_t ldx,
         sub.y_half += static_cast<std::size_t>(r0) * ldy;
       if (sub.gate != nullptr)
         sub.gate += static_cast<std::size_t>(r0) * ldy;
-      if (!Exl3LinearGemm(w, x ? x + static_cast<std::size_t>(r0) * ldx : nullptr,
-                          ldx, 1, nullptr, n,
-                          y ? y + static_cast<std::size_t>(r0) * ldy : nullptr,
-                          ldy, n, route, scratch, stream, sub))
+      if (!Exl3LinearGemm(
+              w, x ? x + static_cast<std::size_t>(r0) * ldx : nullptr, ldx, 1,
+              nullptr, n, y ? y + static_cast<std::size_t>(r0) * ldy : nullptr,
+              ldy, n, route, scratch, stream, sub))
         return false;
     }
     return true;

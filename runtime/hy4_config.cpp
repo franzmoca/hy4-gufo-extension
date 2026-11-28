@@ -256,7 +256,8 @@ bool BackboneTensor(std::string_view name, const Config& c) {
 bool ReadConfigFromExl3(const exl3::Pack& pack, Config* c, std::string* error) {
   const auto& root = pack.Config();
   if (root.member_str("model_type") != kArch) {
-    if (error) *error = "not an hy_v4_flash EXL3 checkpoint";
+    if (error)
+      *error = "not an hy_v4_flash EXL3 checkpoint";
     return false;
   }
   const auto& tc = pack.TextConfig();
@@ -275,7 +276,8 @@ bool ReadConfigFromExl3(const exl3::Pack& pack, Config* c, std::string* error) {
   c->n_rot = static_cast<std::uint32_t>(tc.member_size("qk_rope_head_dim"));
   c->swa_window = static_cast<std::uint32_t>(tc.member_size("sliding_window"));
   c->rms_eps = static_cast<float>(tc.member_double("rms_norm_eps"));
-  if (c->rms_eps <= 0.0f) c->rms_eps = 1e-5f;
+  if (c->rms_eps <= 0.0f)
+    c->rms_eps = 1e-5f;
 
   // RoPE bases from rope_parameters.
   c->rope_base = 10000000.0f;
@@ -284,15 +286,18 @@ bool ReadConfigFromExl3(const exl3::Pack& pack, Config* c, std::string* error) {
     if (const auto* sp = rp->find("deepseek_sparse_attention");
         sp && sp->is_object()) {
       const double theta = sp->member_double("rope_theta");
-      if (theta > 0.0) c->rope_base = static_cast<float>(theta);
+      if (theta > 0.0)
+        c->rope_base = static_cast<float>(theta);
     } else if (const auto* sp2 = rp->find("sparse_attention");
                sp2 && sp2->is_object()) {
       const double theta = sp2->member_double("rope_theta");
-      if (theta > 0.0) c->rope_base = static_cast<float>(theta);
+      if (theta > 0.0)
+        c->rope_base = static_cast<float>(theta);
     }
     if (const auto* sw = rp->find("sliding_attention"); sw && sw->is_object()) {
       const double theta = sw->member_double("rope_theta");
-      if (theta > 0.0) c->rope_base_swa = static_cast<float>(theta);
+      if (theta > 0.0)
+        c->rope_base_swa = static_cast<float>(theta);
     }
   }
 
@@ -304,8 +309,10 @@ bool ReadConfigFromExl3(const exl3::Pack& pack, Config* c, std::string* error) {
       static_cast<std::uint32_t>(tc.member_size("moe_intermediate_size"));
   c->n_latent =
       static_cast<std::uint32_t>(tc.member_size("routed_expert_hidden_size"));
-  c->expert_scale = static_cast<float>(tc.member_double("routed_scaling_factor"));
-  if (c->expert_scale == 0.0f) c->expert_scale = 1.0f;
+  c->expert_scale =
+      static_cast<float>(tc.member_double("routed_scaling_factor"));
+  if (c->expert_scale == 0.0f)
+    c->expert_scale = 1.0f;
   c->expert_norm = true;
   if (const auto* ntp = tc.find("norm_topk_prob"); ntp && ntp->is_bool()) {
     c->expert_norm = ntp->as_bool();
@@ -314,9 +321,11 @@ bool ReadConfigFromExl3(const exl3::Pack& pack, Config* c, std::string* error) {
   // Hyper-connections
   c->hc = static_cast<std::uint32_t>(tc.member_size("hc_mult"));
   c->hc_eps = static_cast<float>(tc.member_double("hc_eps"));
-  if (c->hc_eps <= 0.0f) c->hc_eps = 1e-6f;
+  if (c->hc_eps <= 0.0f)
+    c->hc_eps = 1e-6f;
   c->hc_magnitude = static_cast<float>(tc.member_double("hc_magnitude"));
-  if (c->hc_magnitude == 0.0f) c->hc_magnitude = 1.0f;
+  if (c->hc_magnitude == 0.0f)
+    c->hc_magnitude = 1.0f;
 
   // Indexer
   c->idx_heads = static_cast<std::uint32_t>(tc.member_size("index_n_heads"));
@@ -324,7 +333,8 @@ bool ReadConfigFromExl3(const exl3::Pack& pack, Config* c, std::string* error) {
   c->idx_top_k = static_cast<std::uint32_t>(tc.member_size("index_topk"));
   c->kpool = static_cast<std::uint32_t>(
       tc.member_size("compressed_indexer_compress_ratio"));
-  if (c->kpool == 0) c->kpool = 4;
+  if (c->kpool == 0)
+    c->kpool = 4;
 
   // Per-layer arrays from layer_types / swa_pattern.
   const std::uint32_t n_head_sparse =
@@ -335,7 +345,8 @@ bool ReadConfigFromExl3(const exl3::Pack& pack, Config* c, std::string* error) {
       static_cast<float>(tc.member_double("swiglu_limit"));
   const auto* lt = tc.find("layer_types");
   if (!lt || !lt->is_array() || lt->size() < c->n_layer) {
-    if (error) *error = "EXL3 config missing layer_types";
+    if (error)
+      *error = "EXL3 config missing layer_types";
     return false;
   }
   c->n_head.clear();
@@ -351,13 +362,15 @@ bool ReadConfigFromExl3(const exl3::Pack& pack, Config* c, std::string* error) {
     c->swiglu_clamp.push_back(swiglu_limit);
   }
 
-  // Engram metadata from config.json + ngram_embedding.safetensors + lookup_table.
+  // Engram metadata from config.json + ngram_embedding.safetensors +
+  // lookup_table.
   c->engram_layers.clear();
   if (const auto* el = tc.find("engram_layer_ids"); el && el->is_array()) {
     for (const auto& item : el->items()) {
       const std::uint32_t lid1 = static_cast<std::uint32_t>(item.as_size());
       if (lid1 == 0 || lid1 > c->n_layer) {
-        if (error) *error = "engram_layer_ids out of range";
+        if (error)
+          *error = "engram_layer_ids out of range";
         return false;
       }
       c->engram_layers.push_back(lid1 - 1);
@@ -377,7 +390,8 @@ bool ReadConfigFromExl3(const exl3::Pack& pack, Config* c, std::string* error) {
     c->engram_pad = static_cast<std::uint32_t>(tc.member_size("engram_pad_id"));
     const std::uint32_t cols = c->EngramCols();
 
-    // Read per-layer multipliers, primes and offsets from ngram_embedding.safetensors.
+    // Read per-layer multipliers, primes and offsets from
+    // ngram_embedding.safetensors.
     c->engram_mult.clear();
     c->engram_primes.clear();
     c->engram_offsets.clear();
@@ -389,8 +403,11 @@ bool ReadConfigFromExl3(const exl3::Pack& pack, Config* c, std::string* error) {
       const auto* sizes_t = pack.Find(pfx + "head_vocab_sizes");
       if (!mult_t || !sizes_t || mult_t->dtype != exl3::DType::kI64 ||
           sizes_t->dtype != exl3::DType::kI64 ||
-          mult_t->Elements() != c->engram_ngram || sizes_t->Elements() != cols) {
-        if (error) *error = "EXL3 pack missing Engram hash metadata for layer " + std::to_string(il);
+          mult_t->Elements() != c->engram_ngram ||
+          sizes_t->Elements() != cols) {
+        if (error)
+          *error = "EXL3 pack missing Engram hash metadata for layer " +
+                   std::to_string(il);
         return false;
       }
       const auto* mult_p = static_cast<const std::int64_t*>(mult_t->data);
@@ -411,7 +428,8 @@ bool ReadConfigFromExl3(const exl3::Pack& pack, Config* c, std::string* error) {
                                  ".engram_layer.lookup_table";
     const auto* map_t = pack.Find(map_name);
     if (!map_t || map_t->Elements() < c->n_vocab) {
-      if (error) *error = "EXL3 pack missing " + map_name;
+      if (error)
+        *error = "EXL3 pack missing " + map_name;
       return false;
     }
     c->engram_token_map.resize(c->n_vocab);
@@ -424,18 +442,21 @@ bool ReadConfigFromExl3(const exl3::Pack& pack, Config* c, std::string* error) {
       for (std::uint32_t i = 0; i < c->n_vocab; ++i)
         c->engram_token_map[i] = p[i];
     } else {
-      if (error) *error = "EXL3 lookup_table has unsupported dtype";
+      if (error)
+        *error = "EXL3 lookup_table has unsupported dtype";
       return false;
     }
     if (c->engram_pad >= c->engram_token_map.size()) {
-      if (error) *error = "EXL3 engram_pad out of range";
+      if (error)
+        *error = "EXL3 engram_pad out of range";
       return false;
     }
   }
 
   if (c->n_layer == 0 || c->n_embd == 0 || c->hc == 0 || c->kv_lora == 0 ||
       c->n_rot == 0) {
-    if (error) *error = "EXL3 config missing model dimensions";
+    if (error)
+      *error = "EXL3 config missing model dimensions";
     return false;
   }
   return true;

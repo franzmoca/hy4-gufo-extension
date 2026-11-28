@@ -30,10 +30,10 @@ bool ParseDType(const std::string& name, DType* out, std::size_t* bytes) {
     std::string_view name;
     DType dtype;
     std::size_t bytes;
-  } kTypes[] = {{"F16", DType::kF16, 2},     {"BF16", DType::kBF16, 2},
-                {"F32", DType::kF32, 4},     {"I16", DType::kI16, 2},
-                {"I32", DType::kI32, 4},     {"I64", DType::kI64, 8},
-                {"U8", DType::kU8, 1},       {"F8_E4M3", DType::kF8E4M3, 1}};
+  } kTypes[] = {{"F16", DType::kF16, 2}, {"BF16", DType::kBF16, 2},
+                {"F32", DType::kF32, 4}, {"I16", DType::kI16, 2},
+                {"I32", DType::kI32, 4}, {"I64", DType::kI64, 8},
+                {"U8", DType::kU8, 1},   {"F8_E4M3", DType::kF8E4M3, 1}};
   for (const auto& t : kTypes) {
     if (t.name == name) {
       *out = t.dtype;
