@@ -40,6 +40,7 @@ public:
   /// The target layers whose selections and latent rows the drafter reads
   /// (Session::EnableTaps).
   [[nodiscard]] std::span<const std::uint32_t> TargetLayers() const { return target_layers_; }
+  [[nodiscard]] std::uint32_t MaxDraftTokens() const { return block_size_ - 1; }
   [[nodiscard]] std::uint64_t ResidentBytes() const { return resident_bytes_; }
 
   /// Drafts up to `count` (< kBlock) tokens after `anchor`, the token that
@@ -74,7 +75,22 @@ private:
   std::vector<LayerWeights> layers_;
   Tensor fuse_enorm_, fuse_hnorm_, fuse_eh_, fuse_gate_;
   Tensor corr_hnorm_, corr_enorm_, corr_gate_, corr_up_, corr_down_;
+  // Optional AttentiveCorrection (DFly2-B6).
+  bool has_ac_ = false;
+  Tensor ac_q_in_, ac_q_a_norm_, ac_q_b_, ac_kv_in_, ac_kv_a_norm_;
+  Tensor ac_wk_b_, ac_wv_b_, ac_o_, ac_sinks_;
+  Tensor ac_block_gate_, ac_block_gate_bias_, ac_block_rel_bias_,
+      ac_block_sink_;
   Tensor final_norm_, confidence_w_;
+  bool has_confidence_ = true;
+  bool is_moe_ = false;
+  std::uint32_t block_size_ = kBlock;
+  std::uint32_t moe_num_experts_ = 0;
+  std::uint32_t moe_top_k_ = 0;
+  std::uint32_t moe_inter_ = 0;
+  std::uint32_t moe_latent_ = 0;
+  float moe_route_scale_ = 1.0f;
+  float moe_swiglu_limit_ = 0.0f;
   // The target's LM head for drafts: a Q4_K copy (quarter the bytes of
   // binary16 per draft), else the target's own.
   Tensor head_;

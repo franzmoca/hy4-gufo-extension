@@ -1268,7 +1268,7 @@ std::shared_ptr<ext::TextModelRunner> CreateHy4TextRunner(const ext::TextRunnerO
   std::shared_ptr<Model> model(std::move(loaded));
   max_context = model->SessionContext(max_context);
   std::shared_ptr<Drafter> drafter;
-  const auto draft_tokens = static_cast<std::uint32_t>(draft_tokens_option);
+  std::uint32_t draft_tokens = static_cast<std::uint32_t>(draft_tokens_option);
   if (use_dfly) {
     std::unique_ptr<Drafter> loaded_drafter = Drafter::Load(draft_path, *model, &load_error);
     if (!loaded_drafter) {
@@ -1276,6 +1276,9 @@ std::shared_ptr<ext::TextModelRunner> CreateHy4TextRunner(const ext::TextRunnerO
       return nullptr;
     }
     drafter = std::move(loaded_drafter);
+    if (draft_tokens > drafter->MaxDraftTokens()) {
+      draft_tokens = drafter->MaxDraftTokens();
+    }
     server::Logger::Info("loader", "event=hy4_dfly_loaded resident_bytes=" + std::to_string(drafter->ResidentBytes()) +
                                        " draft_tokens=" + std::to_string(draft_tokens));
   }
