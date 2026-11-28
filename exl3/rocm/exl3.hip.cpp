@@ -672,7 +672,7 @@ using v16h = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
 using v8f = __attribute__((__vector_size__(8 * sizeof(float)))) float;
 
 constexpr int kGemmWaves = 8;    // 16-column blocks: 128 output columns
-constexpr int kFusedWaves = 20;  // fused-input GEMM: 640 output columns
+constexpr int kFusedWaves = 16;  // fused-input GEMM: 512 output columns (3x512 = 1536)
 constexpr int kGemmTiles = 8;    // fused: 16-row token tiles, 128 rows
 // Transformed-input and scratch GEMMs: 128 rows. Transformed-input blocks
 // (down) give each wave two column blocks, so each LDS B fragment feeds two
