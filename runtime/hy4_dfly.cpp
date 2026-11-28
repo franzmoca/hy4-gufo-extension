@@ -459,7 +459,7 @@ std::unique_ptr<Drafter> Drafter::Load(const std::string& path, Model& target, s
   // Q8_0 and a quarter of binary16/BF16); proposals are verified by the exact
   // trunk head.
   if ((out.type == HY4_TYPE_F16 || out.type == HY4_TYPE_BF16 ||
-       out.type == HY4_TYPE_Q8_0) &&
+       out.type == HY4_TYPE_Q8_0 || out.type == kTypeExl3) &&
       out.dims.size() >= 2 && out.dims[0] % 256 == 0) {
     const std::uint64_t superblocks = out.dims[0] * out.dims[1] / 256;
     void* q4k = nullptr;
@@ -467,6 +467,18 @@ std::unique_ptr<Drafter> Drafter::Load(const std::string& path, Model& target, s
                      superblocks * kQ4KBlockBytes, own)) {
       Fail(error, "hy4 dfly: head allocation failed");
       return nullptr;
+    }
+    void* tmp_q8 = nullptr;
+    const void* q8_src = out.data;
+    if (out.type == kTypeExl3) {
+      const std::size_t q8_bytes = exl3::rocm::Exl3Q8Bytes(out.exl3);
+      if (gufo::hip::AllocateDevice(&tmp_q8, q8_bytes) != hipSuccess ||
+          !exl3::rocm::Exl3DequantizeQ8(out.exl3, 0, tmp_q8, load_stream)) {
+        if (tmp_q8) (void)hipFree(tmp_q8);
+        Fail(error, "hy4 dfly: EXL3 head expansion failed");
+        return nullptr;
+      }
+      q8_src = tmp_q8;
     }
     const int quantized =
         out.type == HY4_TYPE_F16
@@ -477,8 +489,10 @@ std::unique_ptr<Drafter> Drafter::Load(const std::string& path, Model& target, s
             ? hy4_quantize_q4_k_bf16(
                   static_cast<const std::uint16_t*>(out.data), superblocks, q4k,
                   load_stream)
-            : hy4_quantize_q4_k_q8_0(out.data, superblocks, q4k, load_stream);
-    if (quantized != 0 || hipStreamSynchronize(load_stream) != hipSuccess) {
+            : hy4_quantize_q4_k_q8_0(q8_src, superblocks, q4k, load_stream);
+    const hipError_t sync_rc = hipStreamSynchronize(load_stream);
+    if (tmp_q8) (void)hipFree(tmp_q8);
+    if (quantized != 0 || sync_rc != hipSuccess) {
       Fail(error, "hy4 dfly: head quantization failed");
       return nullptr;
     }

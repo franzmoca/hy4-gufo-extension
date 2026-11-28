@@ -40,10 +40,6 @@ inline std::uint64_t FastMod64(std::uint64_t x, std::uint32_t d,
 
 }  // namespace
 
-struct Model::Shards {
-  std::unique_ptr<core::GgufReader> trunk;  // every shard, mapped
-};
-
 Model::~Model() {
   if (blas_) (void)hipblasDestroy(static_cast<hipblasHandle_t>(blas_));
   scratch_.reset();
@@ -51,9 +47,18 @@ Model::~Model() {
   if (stream_) (void)hipStreamDestroy(stream_);
 }
 
+std::string Model::Exl3Identity() const {
+  return shards_ && shards_->exl3_pack ? shards_->exl3_pack->Identity()
+                                       : std::string{};
+}
+
 std::unique_ptr<Model> Model::Load(const std::string& trunk_path,
                                    std::string* error,
                                    std::uint32_t max_context) {
+  std::error_code ec;
+  if (std::filesystem::is_directory(trunk_path, ec)) {
+    return LoadExl3(trunk_path, error, max_context);
+  }
   std::unique_ptr<Model> m(new Model());
   m->max_chunk_ =
       max_context != 0 && max_context <= kWideContext ? kMaxChunk : 4096;

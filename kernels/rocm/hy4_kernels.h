@@ -333,6 +333,10 @@ int hy4_add_rms_norm(const float* a, const float* b, const float* weight,
 int hy4_engram_rows(const uint8_t* rows, const float* valid, const float* norm_w, float* out, uint32_t n,
                     uint32_t cols, uint32_t d, float eps, hipStream_t stream);
 
+/// Same as hy4_engram_rows for pre-decoded FP32 rows (EXL3 n-gram tables).
+int hy4_engram_rows_f32(const float* rows, const float* valid, const float* norm_w, float* out, uint32_t n,
+                        uint32_t cols, uint32_t d, float eps, hipStream_t stream);
+
 /* Engram gate and update of the hc streams h[t, hc, dim] from kv[t, hc + 1,
  * dim] (bias added already): for stream i, dot = sum_c rms(h_i)[c] *
  * rms(key_i)[c] * gate_w[i, c] / sqrt(dim), g = sigmoid(sign(dot) *

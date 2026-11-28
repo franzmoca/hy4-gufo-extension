@@ -14,7 +14,9 @@
       "id": "hy4flash",
       "capability": "text_generation",
       "keys": [
-        "gguf:hy_v4_flash"
+        "gguf:hy_v4_flash",
+        "safetensors:hy_v4_flash",
+        "safetensors:HYV4FlashForConditionalGeneration"
       ],
       "model_ids": [
         "Hy4 Flash"
@@ -128,10 +130,31 @@
         "testing"
       ],
       "role": "test"
+    },
+    "hy4flash_exl3_format_test": {
+      "requires": [
+        "testing"
+      ],
+      "role": "test"
+    },
+    "hy4flash_exl3_pack_test": {
+      "requires": [
+        "testing"
+      ],
+      "role": "test"
+    },
+    "hy4flash_exl3_ops_test": {
+      "requires": [
+        "testing",
+        "hip"
+      ],
+      "role": "test"
     }
   },
   "licenses": [
     "LICENSE",
-    "LICENSES/gufo.txt"
+    "LICENSES/gufo.txt",
+    "LICENSES/crucible.txt",
+    "LICENSES/exllamav3.txt"
   ]
 }

@@ -17,6 +17,7 @@ adapted here, not shared; changes to them are this repository's own.
 | `stable_prefix_bytes` in `RenderChat` and its use in `PreparePrompt` and `PrepareImagePrompt` | Gufo `0a473ebf` (`src/families/qwen/text/chat_template.cpp`, `src/families/qwen/vision/prompt.cpp`) | the renderer reports what a following user turn keeps and the prompt is tokenized once; Hy4 cuts after a special token and encodes the shorter side |
 | `kernels/rocm/hy4_q4k_quant.hip.cpp` | Gufo `a33323f2` (`src/models/qwen38_flash_next/kernels/rocm/draft_head.hip.cpp`) | load-time GPU ggml-exact `quantize_row_q4_K_ref` quantizer, generalized to binary16, bfloat16 and Q8_0 inputs for the DFly2 drafter |
 | `hy4_sample_row` in `kernels/rocm/hy4_kernels.hip.cpp` | `ds41-gufo-extension` `239e274` (`kernels/rocm/ds41_v41.hip.cpp`: `ds41_v41_sample_row`) | exact GPU softmax and packed-bitmask grammar-constrained sampling on resident logits, plus masked greedy finish for `temperature <= 0` |
+| `exl3/`, `tests/exl3_*` | `gufo-org/qwen38-flash-next-exl3-gufo-extension` `3b3675c` (MIT, adapting Crucible `6c8b36f` Apache-2.0 and ExLlamaV3 `8c593e4` MIT) | EXL3 `mul1` trellis format, safetensors pack loader, host reference and `gfx1151` wave32 GEMV/WMMA-GEMM/Q8-expansion HIP kernels; namespace moved to `gufo::models::hy4_flash::exl3` and `Pack` extended for `hy_v4_flash` and FP8/U8 Engram tensors |
 
 The model's reference implementations, which nothing here copies:
 

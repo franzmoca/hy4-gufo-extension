@@ -6,6 +6,7 @@
 // extension.
 
 #include <cstdint>
+#include <filesystem>
 #include <gufo/ext/gguf_reader.hpp>
 #include <memory>
 #include <span>
@@ -28,6 +29,12 @@ public:
   /// special token is verified to exist.
   [[nodiscard]] static std::unique_ptr<Tokenizer> Load(
       const core::GgufReader& reader, std::string* error,
+      bool canonicalize_specials = true);
+
+  /// Loads the byte-level BPE tokenizer from a HuggingFace checkpoint
+  /// directory (`tokenizer.json` + `config.json`).
+  [[nodiscard]] static std::unique_ptr<Tokenizer> LoadFromDirectory(
+      const std::filesystem::path& directory, std::string* error,
       bool canonicalize_specials = true);
 
   /// Plain text: special-token spellings are tokenized as text.
