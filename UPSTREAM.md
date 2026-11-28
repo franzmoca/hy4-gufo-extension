@@ -25,4 +25,6 @@ The model's reference implementations, which nothing here copies:
   correctness oracle ([docs/QUALITY.md](docs/QUALITY.md)).
 - Transformers `hy_v4_vl`: the vision tower and merger, transcribed into a
   numpy reference for the vision checks.
-- Tencent's DFly2 release: the drafter's configuration and weights.
+- Tencent's DFly2 release and [AngelSpec](https://github.com/Tencent/AngelSpec)
+  (`Hy4-flash-DFly2-B6`): the drafters' configuration, MoE FFN, and attentive
+  correction reference.
