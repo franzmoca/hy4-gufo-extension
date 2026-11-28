@@ -26,7 +26,18 @@ instead of F16, and its 24 suffixed special tokens use `:6124c78e` instead of
 `:opensource` (canonicalized to `:opensource` at tokenizer load so chat,
 reasoning, tool calls and vision work identically on both trunks). The DFly2
 drafter comes from Tencent's checkpoint (`model-00148-of-00148.safetensors`),
-and the vision tower is the Xylolabs repository's `mmproj-Hy4-flash-BF16.gguf`.
+or the stronger [AngelSlim Hy4-flash-DFly2-B6](https://huggingface.co/AngelSlim/Hy4-flash-DFly2-B6)
+(3 MoE layers + attentive correction, block size 6, auto-detected at load and
+quantized on GPU to 2.0 GiB resident). The vision tower is the Xylolabs
+repository's `mmproj-Hy4-flash-BF16.gguf`.
+
+EXL3 safetensors checkpoints (such as
+[turboderp/Hy4-flash-exl3](https://huggingface.co/turboderp/Hy4-flash-exl3)
+`sc_4.00bpw` or integer-bit-width `sc_3.00bpw`, with native `K=2..8` trellis
+kernels and disk-backed EXL3 Engram rows) also load directly by passing the
+checkpoint directory to `-m`. On `sc_4.00bpw`, the trunk takes 76.1 GiB
+resident (15 GiB less than `Q4_K_M`), decodes at 20.4 tok/s AR and 40 to 61
+tok/s with `DFly2-B6`, and prefills at 800 to 825 tok/s.
 
 ## Build with Gufo
 
@@ -67,15 +78,23 @@ revision tested here.
 ```sh
 gufo serve llm -m Hy4-flash-Q4_K_M-00001-of-00002.gguf \
   --mmproj mmproj-Hy4-flash-BF16.gguf \
-  --dfly-model /path/to/tencent-dfly2   # optional: DFly2 speculative decoding
+  --dfly-model /path/to/dfly2-b6         # optional: DFly2-B6 or tencent-dfly2
+
+# Or with an EXL3 safetensors checkpoint directory:
+gufo serve llm -m /path/to/hy4-flash-exl3-4bpw \
+  --mmproj mmproj-Hy4-flash-BF16.gguf \
+  --dfly-model /path/to/dfly2-b6
 ```
 
-The second GGUF shard (the Engram table) must sit beside the first. Without
+The second GGUF shard (the Engram table) must sit beside the first (or
+`ngram_embedding.safetensors` inside an EXL3 directory). Without
 `--context` a session holds 32,768 tokens; the model's full 1,048,576 tokens
 fit on a 128 GB Strix Halo beside DFly2 and vision. `--dfly-model` takes the drafter's
-safetensors file or the directory holding it. By default it drafts until its
-confidence head predicts acceptance below 0.45, up to 7 tokens;
-`--dfly-draft-tokens` (1 to 7) fixes the count instead. Without `--mmproj`, a single
+safetensors file or the directory holding it. With `tencent-dfly2`, it drafts until its
+confidence head predicts acceptance below 0.45, up to 7 tokens; with `DFly2-B6`
+(no confidence head), it adapts the draft length up to 5 tokens from recent
+acceptance. `--dfly-draft-tokens` (clamped to the drafter's block size minus 1)
+caps the count. Without `--mmproj`, a single
 `mmproj*.gguf` beside the model enables image input. An image takes
 (h/32)·(w/32 + 1) tokens after resizing to 4K to 4M pixels (`detail: low`: at
 most 512²), so a 2048² image takes 4,160.

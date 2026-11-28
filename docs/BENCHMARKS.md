@@ -105,3 +105,32 @@ cache pages (2.1 GiB), which the llama.cpp run does without; the 16K row's
 <!-- /bench -->
 
 ![Memory occupation](artifacts/charts/memory.svg)
+
+## EXL3 (`sc_4.00bpw`) and `DFly2-B6`
+
+Measured on AMD Strix Halo `gfx1151` comparing
+[turboderp/Hy4-flash-exl3](https://huggingface.co/turboderp/Hy4-flash-exl3)
+(`sc_4.00bpw`, native `K=4/6/8` trellis kernels) against Xylolabs `Q4_K_M`
+GGUF, with both [AngelSlim/Hy4-flash-DFly2-B6](https://huggingface.co/AngelSlim/Hy4-flash-DFly2-B6)
+(3 MoE layers + attentive correction, quantized to 2.0 GiB resident) and
+`tencent-dfly2` (5 dense layers, 0.85 GiB resident).
+
+### Autoregressive & quality (`hy4_eval_probe`, warm)
+
+| Metric | EXL3 `sc_4.00bpw` | GGUF `Q4_K_M` | Delta |
+| --- | ---: | ---: | ---: |
+| Resident GPU weights | 76.12 GiB | 91.09 GiB | -14.97 GiB |
+| Prefill `pp2048` | 802.6 tok/s | 906.4 tok/s | -11.5% |
+| Prefill `pp4096` | 825.2 tok/s | 944.2 tok/s | -12.6% |
+| Decode `tg128` (d=2048) | 20.37 tok/s | 18.68 tok/s | +9.0% |
+| Perplexity (`--ppl 4096`, 2 chunks of `EXPERIMENTS.md`) | 18.7371 | 19.2026 | -0.4655 |
+
+### Speculative decoding (`gufo serve llm`, 250 tok max, thinking off)
+
+| Prompt | EXL3 4bpw + `DFly2-B6` | EXL3 4bpw + `tencent-dfly2` | GGUF `Q4_K_M` + `DFly2-B6` | GGUF `Q4_K_M` + `tencent-dfly2` |
+| --- | ---: | ---: | ---: | ---: |
+| Python code (`T=0`) | **46.7 tok/s** (76.0% acc) | 40.0 tok/s (70.9% acc) | 44.1 tok/s (77.9% acc) | 38.3 tok/s (70.0% acc) |
+| Repetitive copy (`T=0`) | 60.9 tok/s (100.0% acc) | **62.6 tok/s** (84.6% acc) | 57.0 tok/s (100.0% acc) | 62.5 tok/s (92.9% acc) |
+| Math word problem (`T=0`) | **40.4 tok/s** (63.5% acc) | 38.5 tok/s (66.4% acc) | 36.9 tok/s (61.0% acc) | 36.2 tok/s (72.9% acc) |
+| Creative story (`T=0.7`) | **26.7 tok/s** (39.4% acc) | 23.5 tok/s (60.4% acc) | 23.3 tok/s (33.8% acc) | 21.1 tok/s (55.7% acc) |
+| Total GPU resident | 78.1 GiB | 77.0 GiB | 93.1 GiB | 91.9 GiB |
