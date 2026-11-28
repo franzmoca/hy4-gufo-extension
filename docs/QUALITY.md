@@ -57,6 +57,26 @@ decoding would: `hy4_eval_probe --passcheck N` gives 0 difference at N = 2 to
 drafter are identical (three prompts, ABBA arms), and draft counts match
 between drafter arms.
 
+## EXL3 checkpoints (2026-11-28)
+
+No reference runs EXL3 weights, so the checks cover what the format adds.
+`hy4flash.exl3_ops` checks each EXL3 kernel against the host decoder
+(`exl3/reference.cpp`); everything after the matrix products is the code the
+rows above check. On `sc_4.00bpw`:
+
+| check | result |
+| --- | --- |
+| verify passes (`--passcheck N`), N = 2 to 8, 400- to 3,712-token contexts | 0 difference, with the expert deduplication of verify passes |
+| KL against the llama.cpp `Q4_K_M` base above | 0.144 ± 0.011, same top 88.3% (this engine on `Q4_K_M`: 0.084) |
+
+The KL row measures how far apart two 4-bit quantizations of the same model
+are, not an error: a misread tensor shows up as a large KL and a broken reply,
+not a few hundredths. Quality itself is the perplexity in
+[BENCHMARKS.md](BENCHMARKS.md#exl3-sc_400bpw-and-dfly2-b6): 18.74 against
+`Q4_K_M`'s 19.20. The DFly2-B6 drafter changes only how many drafts are
+accepted, never the reply: on the same prompts it accepts 76% of drafts on
+code and 100% on copying, as on `Q4_K_M`.
+
 ## Vision
 
 The reference is Tencent's Transformers implementation (PR #50903, the
