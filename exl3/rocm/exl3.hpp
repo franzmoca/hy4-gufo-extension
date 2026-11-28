@@ -81,12 +81,17 @@ inline constexpr std::uint32_t kExl3GemvWideRows = 64;
 /// y[r][0, out) for `rows` rows. Row r reads x + (r / x_div) * ldx and,
 /// with `ids`, multiplies expert ids[r]'s matrix (else expert 0). Rows are
 /// split into launches that fit `scratch`; every row's result is the same
-/// whatever the batch: one fixed accumulation order per output.
+/// whatever the batch: one fixed accumulation order per output. With `gate`,
+/// inputs are silu(gate) * x (with optional `swiglu_clamp` and per-row
+/// `route_w`), `gate` laid out as `x`.
 [[nodiscard]] bool Exl3Linear(const Exl3Weights& w, const float* x,
                               std::uint32_t ldx, std::uint32_t x_div,
                               const std::int32_t* ids, float* y,
                               std::uint32_t ldy, std::uint32_t rows,
-                              const Exl3Scratch& scratch, hipStream_t stream);
+                              const Exl3Scratch& scratch, hipStream_t stream,
+                              const float* gate = nullptr,
+                              const float* route_w = nullptr,
+                              float swiglu_clamp = 0.0F);
 
 /// One linear of an Exl3LinearGroup launch: `rows` rows as Exl3Linear's,
 /// with expert ids (any row count) or without (at most kExl3GemvRows). With
@@ -101,6 +106,8 @@ struct Exl3Job {
   std::uint32_t ldy{0};
   std::uint32_t rows{1};
   const float* gate{nullptr};
+  const float* route_w{nullptr};
+  float swiglu_clamp{0.0F};
 };
 inline constexpr int kExl3GroupJobs = 4;
 

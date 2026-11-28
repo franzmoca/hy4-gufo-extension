@@ -485,6 +485,14 @@ bool Model::AllocScratch(std::string* error) {
       break;
     }
   }
+  if (hipStreamCreateWithFlags(&side_stream_, hipStreamNonBlocking) !=
+          hipSuccess ||
+      hipEventCreateWithFlags(&side_start_, hipEventDisableTiming) !=
+          hipSuccess ||
+      hipEventCreateWithFlags(&side_done_, hipEventDisableTiming) !=
+          hipSuccess) {
+    return Fail(error, "hy4: side stream creation failed");
+  }
   if (has_exl3) {
     constexpr std::size_t kXhElems = std::size_t{16} << 20;
     constexpr std::size_t kPartialElems = std::size_t{16} << 20;
@@ -1963,8 +1971,44 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
 
   const std::uint32_t f = c.n_ff_exp;
   const std::uint32_t used = c.n_expert_used;
-  // Shared expert first, into its own buffer.
-  if (batched && f16_quant(l.down_shexp, c.n_embd, f)) {
+  // In batched MoE prefill, s.ffn_b is unused by the routed path (which writes
+  // SwiGLU outputs directly to s.ffn_c), so a non-EXL3 shared expert can run
+  // concurrently on side_stream_ using slices of s.ffn_b while the routed
+  // pipeline runs on st.
+  const bool overlap_shared =
+      batched && m.side_stream_ != nullptr && used >= 3 &&
+      f16_quant(l.gate_shexp, f, c.n_embd) &&
+      f16_quant(l.up_shexp, f, c.n_embd) &&
+      f16_quant(l.down_shexp, c.n_embd, f) && l.gate_shexp.type != kTypeExl3 &&
+      l.up_shexp.type != kTypeExl3 && l.down_shexp.type != kTypeExl3;
+  struct SideGuard {
+    hipStream_t stream{nullptr};
+    bool active{false};
+    ~SideGuard() {
+      if (active && stream)
+        (void)hipStreamSynchronize(stream);
+    }
+  } side_guard{m.side_stream_, false};
+  if (overlap_shared) {
+    HY4_CHECK(hipEventRecord(m.side_start_, st));
+    HY4_CHECK(hipStreamWaitEvent(m.side_stream_, m.side_start_, 0));
+    side_guard.active = true;
+    const Exec side_ex{m.side_stream_, m.blas_, prompt_pass_, m.gemv_scratch_,
+                       nullptr};
+    float* sh_a = s.ffn_b;
+    float* sh_b = s.ffn_b + std::size_t{n} * f;
+    auto* sh_half =
+        reinterpret_cast<std::uint16_t*>(s.ffn_b + 2 * std::size_t{n} * f);
+    if (!MatVecPair(l.gate_shexp, sh_a, f, l.up_shexp, sh_b, f, s.cur, c.n_embd,
+                    n, side_ex, error, cur_half))
+      return false;
+    HY4_CHECK(hy4_swiglu_half(sh_a, sh_b, nullptr, sh_half, n, f, 0.0f,
+                              m.side_stream_));
+    if (!DenseF16(l.down_shexp, sh_half, s.shared, c.n_embd, f, n,
+                  HY4_F16_X_HALF, side_ex, error))
+      return false;
+    HY4_CHECK(hipEventRecord(m.side_done_, m.side_stream_));
+  } else if (batched && f16_quant(l.down_shexp, c.n_embd, f)) {
     if (!MatVecPair(l.gate_shexp, s.ffn_a, f, l.up_shexp, s.ffn_b, f, s.cur,
                     c.n_embd, n, ex, error, cur_half))
       return false;
@@ -2061,6 +2105,10 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
       if (!MatVec(l.routed_up, s.moe, s.y, c.n_embd, c.n_latent, n, ex, error))
         return false;
     }
+    if (overlap_shared) {
+      HY4_CHECK(hipStreamWaitEvent(st, m.side_done_, 0));
+      side_guard.active = false;
+    }
     HY4_CHECK(hy4_add_rms_norm(s.y, s.shared, l.ffn_post_norm.f32(), s.y, n,
                                c.n_embd, c.rms_eps, st));
     return true;
@@ -2077,13 +2125,11 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
                                     c.n_latent, used, s.ids, s.ffn_a, s.ffn_b,
                                     f, slots, *ex.exl3_scratch, st))
       return Fail(error, "hy4: EXL3 routed gate/up GEMV failed");
-    HY4_CHECK(hy4_swiglu(s.ffn_a, s.ffn_b, s.route_w, s.ffn_c, slots, f,
-                         c.swiglu_clamp[il], st));
-    if (!exl3::rocm::Exl3Linear(l.down_exps.exl3, s.ffn_c, f, 1, s.ids,
-                                s.ffn_a, c.n_latent, slots, *ex.exl3_scratch,
-                                st))
+    if (!exl3::rocm::Exl3Linear(l.down_exps.exl3, s.ffn_b, f, 1, s.ids, s.ffn_c,
+                                c.n_latent, slots, *ex.exl3_scratch, st,
+                                s.ffn_a, s.route_w, c.swiglu_clamp[il]))
       return Fail(error, "hy4: EXL3 routed down GEMV failed");
-    HY4_CHECK(hy4_sum_slots(s.ffn_a, s.moe, n, used, c.n_latent, st));
+    HY4_CHECK(hy4_sum_slots(s.ffn_c, s.moe, n, used, c.n_latent, st));
     return MatVecAdd(l.routed_up, s.moe, s.shared, s.y, c.n_embd, c.n_latent, n,
                      ex, error);
   }

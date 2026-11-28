@@ -198,6 +198,9 @@ private:
   std::uint64_t resident_bytes_ = 0;
   std::uint32_t max_chunk_ = 4096;
   hipStream_t stream_ = nullptr;
+  hipStream_t side_stream_ = nullptr;
+  hipEvent_t side_start_ = nullptr;
+  hipEvent_t side_done_ = nullptr;
   void* blas_ = nullptr;  // hipblasHandle_t
   void* gemv_scratch_ = nullptr;                 // hy4_gemv's, for stream_
   exl3::rocm::Exl3Scratch exl3_scratch_{};       // shared EXL3 scratch
