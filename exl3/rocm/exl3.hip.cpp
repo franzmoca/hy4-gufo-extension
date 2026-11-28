@@ -249,6 +249,8 @@ struct LinearArgs {
   const float* route_w{
       nullptr};              // optional per-row weight when gate != nullptr
   float swiglu_clamp{0.0F};  // optional clamp limit when gate != nullptr
+  const std::int32_t* plan{nullptr};  // optional hy4_expert_plan for verify
+  std::uint32_t plan_stride{0};       // ints per group in `plan`
 };
 
 __device__ __forceinline__ std::uint32_t ExpertOf(const LinearArgs& a,
@@ -317,11 +319,24 @@ __device__ __forceinline__ void GemvBody(
   const int s = static_cast<int>(split);
   const int a0 = s * span;
   const std::uint32_t row0 = zb * R;
-  const int nrows = static_cast<int>(min(a.rows - row0, std::uint32_t{R}));
+  int nrows = 0;
+  std::uint32_t expert = 0U;
+  const std::int32_t* slot_list = nullptr;
+  if (a.plan != nullptr) {
+    if (zb >= static_cast<unsigned>(a.plan[0]))
+      return;
+    const std::int32_t* g =
+        a.plan + 1 + static_cast<std::size_t>(zb) * a.plan_stride;
+    expert = static_cast<std::uint32_t>(g[0]);
+    nrows = min(g[1], R);
+    slot_list = g + 2;
+  } else {
+    nrows = static_cast<int>(min(a.rows - row0, std::uint32_t{R}));
+    expert = ExpertOf(a, row0);
+  }
   const int b = static_cast<int>(group_index) * kWaves + wave;
   const fmt::LaneWindow<K> win(lane);
   const int q = lane & 3;
-  const std::uint32_t expert = ExpertOf(a, row0);
   // The wave's tile stream as a buffer resource: per-lane offsets are fixed,
   // the tile offset is scalar, and the prefetch past the span reads zeros.
   // Front order: chunk (q, s * groups + g) holds the block's 8 column
@@ -381,13 +396,15 @@ __device__ __forceinline__ void GemvBody(
         const int c = (a0 + c0) * 16 + blk * 128 + lane * 4;
         float v[4] = {0.0F, 0.0F, 0.0F, 0.0F};
         if (r < nrows) {
-          const std::uint32_t row = row0 + r;
+          const std::uint32_t row =
+              slot_list != nullptr ? static_cast<std::uint32_t>(slot_list[r])
+                                   : (row0 + r);
           const std::size_t at =
               static_cast<std::size_t>(row / a.x_div) * a.ldx + c;
           const float4 f = *reinterpret_cast<const float4*>(a.x + at);
           float in[4] = {f.x, f.y, f.z, f.w};
           const __half* suh =
-              a.w.suh + static_cast<std::size_t>(ExpertOf(a, row)) * a.w.in + c;
+              a.w.suh + static_cast<std::size_t>(expert) * a.w.in + c;
           const uint2 sh = *reinterpret_cast<const uint2*>(suh);
           if (a.gate != nullptr) {
             // SwigluKernel's product (with optional clamp and route weight),
@@ -480,10 +497,12 @@ __device__ __forceinline__ void GemvBody(
 #pragma unroll
       for (int r = 0; r < R; ++r) {
         if (r < nrows) {
-          float* out =
-              a.partial +
-              (static_cast<std::size_t>(s) * a.rows + row0 + r) * a.w.out +
-              group * 128;
+          const std::uint32_t row =
+              slot_list != nullptr ? static_cast<std::uint32_t>(slot_list[r])
+                                   : (row0 + r);
+          float* out = a.partial +
+                       (static_cast<std::size_t>(s) * a.rows + row) * a.w.out +
+                       group * 128;
           out[col] = acc[r][0];
           out[col + 8] = acc[r][1];
         }
@@ -507,7 +526,9 @@ __device__ __forceinline__ void GemvBody(
   const __half* svh_base = a.w.svh + group * 128 + lane * 4;
   const float out_norm_sign = fmt::kHadamardNorm * SignOfLane();
   for (int r = wave; r < nrows; r += kWaves) {
-    const std::uint32_t row = row0 + r;
+    const std::uint32_t row = slot_list != nullptr
+                                  ? static_cast<std::uint32_t>(slot_list[r])
+                                  : (row0 + r);
     float v[4];
     if (a.splits == 1) {
 #pragma unroll
@@ -528,8 +549,7 @@ __device__ __forceinline__ void GemvBody(
       }
     }
     Wht128Signed(v);
-    const __half* svh =
-        svh_base + static_cast<std::size_t>(ExpertOf(a, row)) * a.w.out;
+    const __half* svh = svh_base + static_cast<std::size_t>(expert) * a.w.out;
     const uint2 sh = *reinterpret_cast<const uint2*>(svh);
     const float2 s01 = __half22float2(*reinterpret_cast<const __half2*>(&sh.x));
     const float2 s23 = __half22float2(*reinterpret_cast<const __half2*>(&sh.y));
@@ -551,17 +571,17 @@ __global__ void __launch_bounds__(kBlockThreads) Exl3GemvKernel(LinearArgs a) {
 
 /// Two matrices of one shape over the same rows in one launch (gate and up
 /// of routed experts): row blocks [0, zsplit) take `a`, the rest `b`.
-template<int K, int R>
+template<int K, int R, int Ring = 8>
 __global__ void __launch_bounds__(kBlockThreads)
     Exl3GemvPairKernel(LinearArgs a, LinearArgs b, unsigned zsplit) {
   __shared__ std::uint32_t xs[kStageWords];
   __shared__ unsigned last_split;
   if (blockIdx.z < zsplit)
-    GemvBody<K, R, 8>(a, blockIdx.x, blockIdx.y, blockIdx.z, gridDim.x, xs,
-                      last_split);
+    GemvBody<K, R, Ring>(a, blockIdx.x, blockIdx.y, blockIdx.z, gridDim.x, xs,
+                         last_split);
   else
-    GemvBody<K, R, 8>(b, blockIdx.x, blockIdx.y, blockIdx.z - zsplit, gridDim.x,
-                      xs, last_split);
+    GemvBody<K, R, Ring>(b, blockIdx.x, blockIdx.y, blockIdx.z - zsplit,
+                         gridDim.x, xs, last_split);
 }
 
 /// Linears of a grouped one-row launch: job j owns blocks [start[j],
@@ -627,7 +647,8 @@ template<int K>
 void LaunchGemv(const LinearArgs& a, int rows_per_block, hipStream_t stream) {
   const std::uint32_t groups = (a.w.out / 16 + kWaves - 1) / kWaves;
   const std::uint32_t row_blocks =
-      (a.rows + rows_per_block - 1) / rows_per_block;
+      a.plan != nullptr ? std::min(a.rows, a.w.experts)
+                        : (a.rows + rows_per_block - 1) / rows_per_block;
   const dim3 grid(groups, static_cast<unsigned>(a.splits), row_blocks);
   if (rows_per_block == 1) {
     if (a.ids != nullptr)
@@ -645,6 +666,9 @@ void LaunchGemv(const LinearArgs& a, int rows_per_block, hipStream_t stream) {
   } else if (rows_per_block == 4) {
     hipLaunchKernelGGL((Exl3GemvKernel<K, 4, kNarrowRing>), grid,
                        dim3(kBlockThreads), 0, stream, a);
+  } else if (rows_per_block == 16) {
+    hipLaunchKernelGGL((Exl3GemvKernel<K, 16, kNarrowRing>), grid,
+                       dim3(kBlockThreads), 0, stream, a);
   } else {
     hipLaunchKernelGGL((Exl3GemvKernel<K, kExl3GemvRows, kNarrowRing>), grid,
                        dim3(kBlockThreads), 0, stream, a);
@@ -653,11 +677,27 @@ void LaunchGemv(const LinearArgs& a, int rows_per_block, hipStream_t stream) {
 
 template<int K>
 void LaunchGemvPair(const LinearArgs& a, const LinearArgs& b,
-                    hipStream_t stream) {
+                    int rows_per_block, hipStream_t stream) {
   const std::uint32_t groups = (a.w.out / 16 + kWaves - 1) / kWaves;
-  const dim3 grid(groups, static_cast<unsigned>(a.splits), 2 * a.rows);
-  hipLaunchKernelGGL((Exl3GemvPairKernel<K, 1>), grid, dim3(kBlockThreads), 0,
-                     stream, a, b, a.rows);
+  const std::uint32_t zsplit =
+      a.plan != nullptr ? std::min(a.rows, a.w.experts) : a.rows;
+  const dim3 grid(groups, static_cast<unsigned>(a.splits), 2 * zsplit);
+  if (rows_per_block == 1) {
+    hipLaunchKernelGGL((Exl3GemvPairKernel<K, 1, 8>), grid, dim3(kBlockThreads),
+                       0, stream, a, b, zsplit);
+  } else if (rows_per_block == 2) {
+    hipLaunchKernelGGL((Exl3GemvPairKernel<K, 2, kNarrowRing>), grid,
+                       dim3(kBlockThreads), 0, stream, a, b, zsplit);
+  } else if (rows_per_block == 4) {
+    hipLaunchKernelGGL((Exl3GemvPairKernel<K, 4, kNarrowRing>), grid,
+                       dim3(kBlockThreads), 0, stream, a, b, zsplit);
+  } else if (rows_per_block == 16) {
+    hipLaunchKernelGGL((Exl3GemvPairKernel<K, 16, kNarrowRing>), grid,
+                       dim3(kBlockThreads), 0, stream, a, b, zsplit);
+  } else {
+    hipLaunchKernelGGL((Exl3GemvPairKernel<K, kExl3GemvRows, kNarrowRing>),
+                       grid, dim3(kBlockThreads), 0, stream, a, b, zsplit);
+  }
 }
 
 /// Split-K factor of a shape: enough blocks for the GPU at one row (four
@@ -1418,12 +1458,16 @@ bool Exl3Linear(const Exl3Weights& w, const float* x, std::uint32_t ldx,
                 std::uint32_t x_div, const std::int32_t* ids, float* y,
                 std::uint32_t ldy, std::uint32_t rows,
                 const Exl3Scratch& scratch, hipStream_t stream,
-                const float* gate, const float* route_w, float swiglu_clamp) {
+                const float* gate, const float* route_w, float swiglu_clamp,
+                const std::int32_t* plan, std::uint32_t plan_stride,
+                std::uint32_t max_cols) {
   if (rows == 0)
     return true;
   if (w.tiles == nullptr || w.in % 128 != 0 || w.out % 128 != 0 ||
       w.k < fmt::kMinTileK || w.k > fmt::kMaxTileK || x_div == 0)
     return false;
+  const bool use_plan = plan != nullptr && plan_stride >= 2 && max_cols > 1 &&
+                        max_cols <= 16 && ids != nullptr;
   const bool experts = ids != nullptr;
   const int splits = w.front != 0 ? w.front : Splits(w, experts);
   const std::uint32_t groups = w.out / 128;
@@ -1436,8 +1480,11 @@ bool Exl3Linear(const Exl3Weights& w, const float* x, std::uint32_t ldx,
     chunk = std::min(
         scratch.partial_elems / (static_cast<std::size_t>(splits) * w.out),
         scratch.done_elems / groups);
-    if (chunk < rows)
+    if (chunk < rows) {
+      if (use_plan)
+        return false;
       chunk = chunk / kExl3GemvRows * kExl3GemvRows / x_div * x_div;
+    }
   }
   if (chunk == 0)
     return false;
@@ -1462,13 +1509,19 @@ bool Exl3Linear(const Exl3Weights& w, const float* x, std::uint32_t ldx,
                      ? gate + static_cast<std::size_t>(r0 / x_div) * ldx
                      : nullptr,
                  route_w != nullptr ? route_w + r0 : nullptr,
-                 swiglu_clamp};
+                 swiglu_clamp,
+                 use_plan ? plan : nullptr,
+                 use_plan ? plan_stride : 0U};
     // Wide verification shares each decoded tile across 64 rows.
     // Verification rows share each decoded tile: the narrowest row group
     // that holds them, or 64 rows for wide passes.
-    const int rows_per_block = experts || n == 1 ? 1
-                               : n <= 2          ? 2
-                               : n <= 4          ? 4
+    const int rows_per_block = use_plan            ? (max_cols <= 2   ? 2
+                                                      : max_cols <= 4 ? 4
+                                                      : max_cols <= 8 ? 8
+                                                                      : 16)
+                               : experts || n == 1 ? 1
+                               : n <= 2            ? 2
+                               : n <= 4            ? 4
                                : n > static_cast<std::uint32_t>(kExl3GemvRows)
                                    ? static_cast<int>(kExl3GemvWideRows)
                                    : static_cast<int>(kExl3GemvRows);
@@ -1505,7 +1558,9 @@ bool Exl3LinearPair(const Exl3Weights& wa, const Exl3Weights& wb,
                     const float* x, std::uint32_t ldx, std::uint32_t x_div,
                     const std::int32_t* ids, float* ya, float* yb,
                     std::uint32_t ldy, std::uint32_t rows,
-                    const Exl3Scratch& scratch, hipStream_t stream) {
+                    const Exl3Scratch& scratch, hipStream_t stream,
+                    const std::int32_t* plan, std::uint32_t plan_stride,
+                    std::uint32_t max_cols) {
   const bool same = wa.in == wb.in && wa.out == wb.out && wa.k == wb.k;
   const int splits = wa.front != 0 ? wa.front : Splits(wa, ids != nullptr);
   if (wb.front != wa.front)
@@ -1517,12 +1572,36 @@ bool Exl3LinearPair(const Exl3Weights& wa, const Exl3Weights& wb,
       2 * partial > scratch.partial_elems ||
       2 * static_cast<std::size_t>(rows) * groups > scratch.done_elems ||
       wa.k < fmt::kMinTileK || wa.k > fmt::kMaxTileK) {
-    return Exl3Linear(wa, x, ldx, x_div, ids, ya, ldy, rows, scratch, stream) &&
-           Exl3Linear(wb, x, ldx, x_div, ids, yb, ldy, rows, scratch, stream);
+    return Exl3Linear(wa, x, ldx, x_div, ids, ya, ldy, rows, scratch, stream,
+                      nullptr, nullptr, 0.0F, plan, plan_stride, max_cols) &&
+           Exl3Linear(wb, x, ldx, x_div, ids, yb, ldy, rows, scratch, stream,
+                      nullptr, nullptr, 0.0F, plan, plan_stride, max_cols);
   }
-  LinearArgs a{wa,          x,   nullptr, ldx,        x_div,           ids,
-               ya,          ldy, rows,    scratch.xh, scratch.partial, splits,
-               scratch.done};
+  const bool use_plan =
+      plan != nullptr && plan_stride >= 2 && max_cols > 1 && max_cols <= 16;
+  const int rows_per_block = use_plan ? (max_cols <= 2   ? 2
+                                         : max_cols <= 4 ? 4
+                                         : max_cols <= 8 ? 8
+                                                         : 16)
+                                      : 1;
+  LinearArgs a{wa,
+               x,
+               nullptr,
+               ldx,
+               x_div,
+               ids,
+               ya,
+               ldy,
+               rows,
+               scratch.xh,
+               scratch.partial,
+               splits,
+               scratch.done,
+               nullptr,
+               nullptr,
+               0.0F,
+               use_plan ? plan : nullptr,
+               use_plan ? plan_stride : 0U};
   LinearArgs b = a;
   b.w = wb;
   b.y = yb;
@@ -1530,25 +1609,25 @@ bool Exl3LinearPair(const Exl3Weights& wa, const Exl3Weights& wb,
   b.done = scratch.done + static_cast<std::size_t>(rows) * groups;
   switch (wa.k) {
     case 2:
-      LaunchGemvPair<2>(a, b, stream);
+      LaunchGemvPair<2>(a, b, rows_per_block, stream);
       break;
     case 3:
-      LaunchGemvPair<3>(a, b, stream);
+      LaunchGemvPair<3>(a, b, rows_per_block, stream);
       break;
     case 4:
-      LaunchGemvPair<4>(a, b, stream);
+      LaunchGemvPair<4>(a, b, rows_per_block, stream);
       break;
     case 5:
-      LaunchGemvPair<5>(a, b, stream);
+      LaunchGemvPair<5>(a, b, rows_per_block, stream);
       break;
     case 6:
-      LaunchGemvPair<6>(a, b, stream);
+      LaunchGemvPair<6>(a, b, rows_per_block, stream);
       break;
     case 7:
-      LaunchGemvPair<7>(a, b, stream);
+      LaunchGemvPair<7>(a, b, rows_per_block, stream);
       break;
     case 8:
-      LaunchGemvPair<8>(a, b, stream);
+      LaunchGemvPair<8>(a, b, rows_per_block, stream);
       break;
     default:
       return false;

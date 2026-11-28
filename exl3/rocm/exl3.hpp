@@ -83,15 +83,16 @@ inline constexpr std::uint32_t kExl3GemvWideRows = 64;
 /// split into launches that fit `scratch`; every row's result is the same
 /// whatever the batch: one fixed accumulation order per output. With `gate`,
 /// inputs are silu(gate) * x (with optional `swiglu_clamp` and per-row
-/// `route_w`), `gate` laid out as `x`.
-[[nodiscard]] bool Exl3Linear(const Exl3Weights& w, const float* x,
-                              std::uint32_t ldx, std::uint32_t x_div,
-                              const std::int32_t* ids, float* y,
-                              std::uint32_t ldy, std::uint32_t rows,
-                              const Exl3Scratch& scratch, hipStream_t stream,
-                              const float* gate = nullptr,
-                              const float* route_w = nullptr,
-                              float swiglu_clamp = 0.0F);
+/// `route_w`), `gate` laid out as `x`. With `plan` (from `hy4_expert_plan`,
+/// stride `plan_stride`, at most `max_cols <= 16` slots per unique expert),
+/// each unique expert is read once and shared across its slots.
+[[nodiscard]] bool Exl3Linear(
+    const Exl3Weights& w, const float* x, std::uint32_t ldx,
+    std::uint32_t x_div, const std::int32_t* ids, float* y, std::uint32_t ldy,
+    std::uint32_t rows, const Exl3Scratch& scratch, hipStream_t stream,
+    const float* gate = nullptr, const float* route_w = nullptr,
+    float swiglu_clamp = 0.0F, const std::int32_t* plan = nullptr,
+    std::uint32_t plan_stride = 0, std::uint32_t max_cols = 1);
 
 /// One linear of an Exl3LinearGroup launch: `rows` rows as Exl3Linear's,
 /// with expert ids (any row count) or without (at most kExl3GemvRows). With
@@ -188,13 +189,13 @@ struct Exl3GemmOut {
 /// Exl3Linear of two expert stacks of one shape over the same rows (gate
 /// and up) in one launch; falls back to two launches when the scratch is
 /// too small. Same per-row arithmetic as Exl3Linear.
-[[nodiscard]] bool Exl3LinearPair(const Exl3Weights& wa, const Exl3Weights& wb,
-                                  const float* x, std::uint32_t ldx,
-                                  std::uint32_t x_div, const std::int32_t* ids,
-                                  float* ya, float* yb, std::uint32_t ldy,
-                                  std::uint32_t rows,
-                                  const Exl3Scratch& scratch,
-                                  hipStream_t stream);
+[[nodiscard]] bool Exl3LinearPair(
+    const Exl3Weights& wa, const Exl3Weights& wb, const float* x,
+    std::uint32_t ldx, std::uint32_t x_div, const std::int32_t* ids, float* ya,
+    float* yb, std::uint32_t ldy, std::uint32_t rows,
+    const Exl3Scratch& scratch, hipStream_t stream,
+    const std::int32_t* plan = nullptr, std::uint32_t plan_stride = 0,
+    std::uint32_t max_cols = 1);
 
 /// Repacks `experts` stored trellis matrices (row-major tiles, as the
 /// checkpoint holds them, at byte offsets `src_offsets[e]` of `base`) into
