@@ -313,9 +313,9 @@ std::unique_ptr<Model> Model::LoadExl3(const std::string& dir_path,
   };
 
   // Loads a single EXL3 linear `<prefix>.{trellis,suh,svh,mul1}`.
-  // If K in [2..6] and `out_dim == stored_out`, keeps it as kTypeExl3 in front
-  // order. If K in [7..8] or `out_dim < stored_out` (padded, e.g. kv_a 640->576),
-  // expands on GPU to Q8_0 and slices to `out_dim`.
+  // If K in [2..8], `out_dim == stored_out`, and dimensions are multiples of
+  // 128, keeps it as native kTypeExl3 in front order. Otherwise (e.g. padded
+  // kv_a 640->576), expands on GPU to Q8_0 and slices to `out_dim`.
   auto load_exl3_linear = [&](const std::string& prefix, std::uint32_t exp_in,
                               std::uint32_t exp_out, Tensor* out) -> bool {
     const auto* tr = pack.Find(prefix + ".trellis");
