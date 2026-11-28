@@ -2152,13 +2152,21 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
         l.down_exps.type != kTypeExl3)
       return Fail(error, "hy4: EXL3 decode experts require EXL3 gate/up/down");
     const std::uint32_t slots = n * used;
+    const std::int32_t* plan = nullptr;
+    if (n > 1 && slots <= HY4_EXPERT_PLAN_SLOTS) {
+      HY4_CHECK(hy4_expert_plan(s.ids, slots, s.route_plan, st));
+      plan = s.route_plan;
+    }
+    const std::uint32_t plan_stride = 2 + HY4_GEMV_MAX_TOKENS;
     if (!exl3::rocm::Exl3LinearPair(l.gate_exps.exl3, l.up_exps.exl3, s.latent,
                                     c.n_latent, used, s.ids, s.ffn_a, s.ffn_b,
-                                    f, slots, *ex.exl3_scratch, st))
+                                    f, slots, *ex.exl3_scratch, st, plan,
+                                    plan_stride, n))
       return Fail(error, "hy4: EXL3 routed gate/up GEMV failed");
     if (!exl3::rocm::Exl3Linear(l.down_exps.exl3, s.ffn_b, f, 1, s.ids, s.ffn_c,
                                 c.n_latent, slots, *ex.exl3_scratch, st,
-                                s.ffn_a, s.route_w, c.swiglu_clamp[il]))
+                                s.ffn_a, s.route_w, c.swiglu_clamp[il], plan,
+                                plan_stride, n))
       return Fail(error, "hy4: EXL3 routed down GEMV failed");
     HY4_CHECK(hy4_sum_slots(s.ffn_c, s.moe, n, used, c.n_latent, st));
     return MatVecAdd(l.routed_up, s.moe, s.shared, s.y, c.n_embd, c.n_latent, n,
