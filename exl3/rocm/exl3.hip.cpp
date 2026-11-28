@@ -611,8 +611,14 @@ __global__ void __launch_bounds__(kBlockThreads)
     case 5:
       body.template operator()<5>();
       break;
-    default:
+    case 6:
       body.template operator()<6>();
+      break;
+    case 7:
+      body.template operator()<7>();
+      break;
+    default:
+      body.template operator()<8>();
       break;
   }
 }
@@ -1482,6 +1488,12 @@ bool Exl3Linear(const Exl3Weights& w, const float* x, std::uint32_t ldx,
       case 6:
         LaunchGemv<6>(a, rows_per_block, stream);
         break;
+      case 7:
+        LaunchGemv<7>(a, rows_per_block, stream);
+        break;
+      case 8:
+        LaunchGemv<8>(a, rows_per_block, stream);
+        break;
       default:
         return false;
     }
@@ -1531,6 +1543,12 @@ bool Exl3LinearPair(const Exl3Weights& wa, const Exl3Weights& wb,
       break;
     case 6:
       LaunchGemvPair<6>(a, b, stream);
+      break;
+    case 7:
+      LaunchGemvPair<7>(a, b, stream);
+      break;
+    case 8:
+      LaunchGemvPair<8>(a, b, stream);
       break;
     default:
       return false;
@@ -1705,6 +1723,16 @@ bool Exl3LinearGemm(const Exl3Weights& w, const float* x, std::uint32_t ldx,
                                              kTransformedTiles>),
                              grid, block, 0, stream, g);
           break;
+        case 7:
+          hipLaunchKernelGGL((Exl3GemmKernel<7, false, kGemmWaves, kDownBlocks,
+                                             kTransformedTiles>),
+                             grid, block, 0, stream, g);
+          break;
+        case 8:
+          hipLaunchKernelGGL((Exl3GemmKernel<8, false, kGemmWaves, kDownBlocks,
+                                             kTransformedTiles>),
+                             grid, block, 0, stream, g);
+          break;
         default:
           return false;
       }
@@ -1734,6 +1762,16 @@ bool Exl3LinearGemm(const Exl3Weights& w, const float* x, std::uint32_t ldx,
       case 6:
         hipLaunchKernelGGL(
             (Exl3GemmKernel<6, true, kFusedWaves, 2, kGemmTiles>), fgrid,
+            fblock, 0, stream, g);
+        break;
+      case 7:
+        hipLaunchKernelGGL(
+            (Exl3GemmKernel<7, true, kFusedWaves, 2, kGemmTiles>), fgrid,
+            fblock, 0, stream, g);
+        break;
+      case 8:
+        hipLaunchKernelGGL(
+            (Exl3GemmKernel<8, true, kFusedWaves, 2, kGemmTiles>), fgrid,
             fblock, 0, stream, g);
         break;
       default:
@@ -1774,6 +1812,16 @@ bool Exl3LinearGemm(const Exl3Weights& w, const float* x, std::uint32_t ldx,
     case 6:
       hipLaunchKernelGGL(
           (Exl3GemmKernel<6, false, kGemmWaves, 1, kTransformedTiles>), grid,
+          block, 0, stream, g);
+      break;
+    case 7:
+      hipLaunchKernelGGL(
+          (Exl3GemmKernel<7, false, kGemmWaves, 1, kTransformedTiles>), grid,
+          block, 0, stream, g);
+      break;
+    case 8:
+      hipLaunchKernelGGL(
+          (Exl3GemmKernel<8, false, kGemmWaves, 1, kTransformedTiles>), grid,
           block, 0, stream, g);
       break;
     default:

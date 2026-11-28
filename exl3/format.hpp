@@ -25,10 +25,10 @@ inline constexpr std::uint32_t kMul1 = 0x83DCD12DU;
 inline constexpr std::uint32_t kHadamardSize = 128;
 /// 1 / sqrt(128), the orthonormal Hadamard scale.
 inline constexpr float kHadamardNorm = 0.088388347648F;
-/// Supported integer bit widths of linear tiles (2..6 for GEMV/GEMM, up to 8
-/// for Q8_0 load-time expansion).
+/// Supported integer bit widths of linear tiles (2..8 for GEMV/GEMM and
+/// Q8_0 load-time expansion).
 inline constexpr int kMinTileK = 2;
-inline constexpr int kMaxTileK = 6;
+inline constexpr int kMaxTileK = 8;
 inline constexpr int kMaxDequantK = 8;
 /// The n-gram table row width.
 inline constexpr std::uint32_t kNgramRowDim = 160;

@@ -215,6 +215,18 @@ bool MatVecPair(const Tensor& w1, float* y1, std::uint32_t m1, const Tensor& w2,
                             ex.gemv_scratch, ex.stream));
     return true;
   }
+  if (n <= Model::kVecMax && !ex.prompt && w1.type == kTypeExl3 &&
+      w2.type == kTypeExl3 && ex.exl3_scratch &&
+      n <= exl3::rocm::kExl3GemvRows && w1.dims.size() >= 2 &&
+      w1.dims[0] == k && w1.dims[1] == m1 && w2.dims.size() >= 2 &&
+      w2.dims[0] == k && w2.dims[1] == m2) {
+    const exl3::rocm::Exl3Job jobs[2] = {
+        {w1.exl3, x, k, 1, nullptr, y1, m1, n, nullptr, nullptr, 0.0F},
+        {w2.exl3, x, k, 1, nullptr, y2, m2, n, nullptr, nullptr, 0.0F},
+    };
+    if (exl3::rocm::Exl3LinearGroup(jobs, 2, *ex.exl3_scratch, ex.stream))
+      return true;
+  }
   return MatVec(w1, x, y1, m1, k, n, ex, error, xh) &&
          MatVec(w2, x, y2, m2, k, n, ex, error, xh);
 }
@@ -1956,6 +1968,15 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
       if (!DenseF16(l.ffn_down, ffn_half, s.y, c.n_embd, f, n, HY4_F16_X_HALF,
                     ex, error))
         return false;
+    } else if (!batched && l.ffn_gate.type == kTypeExl3 &&
+               l.ffn_up.type == kTypeExl3 && l.ffn_down.type == kTypeExl3 &&
+               ex.exl3_scratch) {
+      if (!MatVecPair(l.ffn_gate, s.ffn_a, f, l.ffn_up, s.ffn_b, f, s.cur,
+                      c.n_embd, n, ex, error, cur_half))
+        return false;
+      if (!exl3::rocm::Exl3Linear(l.ffn_down.exl3, s.ffn_b, f, 1, nullptr, s.y,
+                                  c.n_embd, n, *ex.exl3_scratch, st, s.ffn_a))
+        return Fail(error, "hy4: EXL3 dense ffn_down GEMV failed");
     } else {
       if (!SwigluVec(l.ffn_gate, l.ffn_up, s.ffn_a, s.ffn_b, s.ffn_c, f, s.cur,
                      c.n_embd, n, ex, error, cur_half))
@@ -2018,6 +2039,16 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
     if (!DenseF16(l.down_shexp, ffn_half, s.shared, c.n_embd, f, n,
                   HY4_F16_X_HALF, ex, error))
       return false;
+  } else if (!batched && l.gate_shexp.type == kTypeExl3 &&
+             l.up_shexp.type == kTypeExl3 && l.down_shexp.type == kTypeExl3 &&
+             ex.exl3_scratch) {
+    if (!MatVecPair(l.gate_shexp, s.ffn_a, f, l.up_shexp, s.ffn_b, f, s.cur,
+                    c.n_embd, n, ex, error, cur_half))
+      return false;
+    if (!exl3::rocm::Exl3Linear(l.down_shexp.exl3, s.ffn_b, f, 1, nullptr,
+                                s.shared, c.n_embd, n, *ex.exl3_scratch, st,
+                                s.ffn_a))
+      return Fail(error, "hy4: EXL3 shared down GEMV failed");
   } else {
     if (!SwigluVec(l.gate_shexp, l.up_shexp, s.ffn_a, s.ffn_b, s.ffn_c, f,
                    s.cur, c.n_embd, n, ex, error, cur_half))

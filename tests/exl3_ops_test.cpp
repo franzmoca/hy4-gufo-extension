@@ -571,18 +571,18 @@ void GroupCase(int dense_k, int expert_k) {
 
 int main() {
   try {
-    for (const int k : {2, 3, 4, 5, 6}) {
+    for (const int k : {2, 3, 4, 5, 6, 7, 8}) {
       DenseCase(256, 384, k, 1);
       DenseCase(2560, 512, k, 11);
       DenseCase(2560, 512, k, 2);
       DenseCase(2560, 512, k, 3);
       ExpertCase(k);
     }
-    for (const int k : {2, 3, 4, 5, 6}) {
+    for (const int k : {2, 3, 4, 5, 6, 7, 8}) {
       GemmDenseCase(256, 384, k, 600);
       GemmRoutedCase(k);
     }
-    for (const int k : {2, 4, 6})
+    for (const int k : {2, 4, 6, 7, 8})
       DequantCase(k);
     GemmDenseCase(2560, 640, 4, 129);
     GemmDenseCase(6144, 2560, 6, 33);
@@ -591,7 +591,8 @@ int main() {
     DenseCase(6144, 2560, 6, 65);
     DenseCase(6144, 2560, 6, 9);
     for (const auto& [dense_k, expert_k] :
-         {std::pair{6, 4}, std::pair{5, 3}, std::pair{4, 2}})
+         {std::pair{8, 4}, std::pair{7, 3}, std::pair{6, 4}, std::pair{5, 3},
+          std::pair{4, 2}})
       GroupCase(dense_k, expert_k);
     SelectCase();
     NgramCase();
