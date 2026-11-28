@@ -234,6 +234,15 @@ public:
       dfly_cooldown_ = kAdaptiveCooldownSteps;
     }
   }
+  [[nodiscard]] std::uint32_t AdaptiveDraftCount(
+      std::uint32_t max_draft, bool adaptive_enabled) const noexcept {
+    if (!adaptive_enabled || dfly_rounds_ < kAdaptiveWarmupRounds ||
+        max_draft <= 2)
+      return max_draft;
+    const auto want =
+        static_cast<std::uint32_t>(std::ceil(dfly_ewma_acc_) + 1.0f);
+    return std::clamp<std::uint32_t>(want, 2u, max_draft);
+  }
   void ResetDflyTracker() noexcept {
     dfly_ewma_acc_ = 1.0f;
     dfly_rounds_ = 0;
@@ -879,9 +888,13 @@ private:
     work.Accept(anchor.token);
     plan.step.selections.push_back(std::move(anchor));
 
-    if (draft)
-      plan.draft_count = static_cast<std::uint32_t>(
+    if (draft) {
+      const auto cap = static_cast<std::uint32_t>(
           std::min<std::size_t>(draft_tokens_, draft_room));
+      plan.draft_count = drafter_->HasConfidenceHead()
+                             ? cap
+                             : hy4.AdaptiveDraftCount(cap, dfly_adaptive_);
+    }
     plan.tokens = {anchor_token};
     plan.tokens.insert(plan.tokens.end(), plan.proposals.begin(),
                        plan.proposals.end());

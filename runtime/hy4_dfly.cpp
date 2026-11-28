@@ -540,13 +540,16 @@ std::unique_ptr<Drafter> Drafter::Load(const std::string& path, Model& target, s
   if (!ok) return nullptr;
   if (d->has_ac_) {
     const std::string ac = root + "hidden_correction.attention.";
-    ok = matrix(ac + "q_in.weight", kQLora, 2 * kHidden, &d->ac_q_in_) &&
+    ok = matrix(ac + "q_in.weight", kQLora, 2 * kHidden, &d->ac_q_in_, true) &&
          vector(ac + "q_a_layernorm.weight", kQLora, &d->ac_q_a_norm_) &&
-         matrix(ac + "q_b_proj.weight", kHeads * kHeadK, kQLora, &d->ac_q_b_) &&
-         matrix(ac + "kv_in.weight", kLatent, 2 * kHidden, &d->ac_kv_in_) &&
+         matrix(ac + "q_b_proj.weight", kHeads * kHeadK, kQLora, &d->ac_q_b_,
+                true) &&
+         matrix(ac + "kv_in.weight", kLatent, 2 * kHidden, &d->ac_kv_in_,
+                true) &&
          vector(ac + "kv_a_layernorm.weight", kKvLora, &d->ac_kv_a_norm_) &&
          load_kv_b(ac + "kv_b_proj.weight", &d->ac_wk_b_, &d->ac_wv_b_) &&
-         matrix(ac + "o_proj.weight", kHidden, kHeads * kHeadV, &d->ac_o_) &&
+         matrix(ac + "o_proj.weight", kHidden, kHeads * kHeadV, &d->ac_o_,
+                true) &&
          vector(ac + "learnable_sink_param", kHeads, &d->ac_sinks_) &&
          st.Read(ac + "block_gate.weight", {kHeads, 2 * kHidden}, &host,
                  error) &&

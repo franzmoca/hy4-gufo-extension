@@ -41,6 +41,7 @@ public:
   /// (Session::EnableTaps).
   [[nodiscard]] std::span<const std::uint32_t> TargetLayers() const { return target_layers_; }
   [[nodiscard]] std::uint32_t MaxDraftTokens() const { return block_size_ - 1; }
+  [[nodiscard]] bool HasConfidenceHead() const { return has_confidence_; }
   [[nodiscard]] std::uint64_t ResidentBytes() const { return resident_bytes_; }
 
   /// Drafts up to `count` (< kBlock) tokens after `anchor`, the token that

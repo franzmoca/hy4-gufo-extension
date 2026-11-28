@@ -2510,6 +2510,69 @@ void TestDflyAttention() {
           want[(t * heads + h) * dv + c] += sc[j] / den * rows[j][c];
     }
   Near(Host(out, n * heads * dv), want, 1e-5, "dfly_attention");
+
+  // Context-only mode (kva == nullptr, used by DFly2-B6 AttentiveCorrection)
+  // plus hy4_dfly_block_gated_attn on top.
+  const uint32_t slot = 4;
+  const auto q1 = Random(heads * dk, -1, 1);
+  const auto block_kv = Random((slot + 1) * dk, -1, 1);
+  const auto rel_bias = Random(heads * 16, -0.5f, 0.5f);
+  const auto block_sink = Random(heads, -1, 1);
+  const auto gate_raw = Random(heads, -1, 1);
+  const auto gate_bias = Random(heads * 16, -0.5f, 0.5f);
+  float* out1 = Device(std::vector<float>(heads * dv));
+  Expect(hy4_dfly_attention(Device(q1), Device(cbits), ring, Device(sel),
+                            sel_count, limit, nullptr, Device(sinks), scale,
+                            out1, 1, heads, dk, dv, dw, work, nullptr) == 0,
+         "dfly_attention context-only status");
+  Expect(hy4_dfly_block_gated_attn(Device(q1), Device(block_kv),
+                                   Device(rel_bias), Device(block_sink),
+                                   Device(gate_raw), Device(gate_bias), scale,
+                                   slot, heads, dk, dv, out1, nullptr) == 0,
+         "dfly_block_gated_attn status");
+  std::vector<double> want1(heads * dv, 0.0);
+  for (uint32_t h = 0; h < heads; ++h) {
+    // Context-only read.
+    std::vector<double> sc;
+    std::vector<const float*> rows;
+    double mx = sinks[h];
+    for (uint32_t j = 0; j < sel_count; ++j) {
+      if (sel[j] < 0 || sel[j] > limit)
+        continue;
+      const float* kr = &cache[((uint32_t)sel[j] % ring) * dk];
+      double d = 0;
+      for (uint32_t i = 0; i < dk; ++i)
+        d += (double)q1[h * dk + i] * kr[i];
+      sc.push_back(d * scale);
+      rows.push_back(kr);
+      mx = std::max(mx, sc.back());
+    }
+    double den = std::exp(sinks[h] - mx);
+    for (double& e : sc)
+      den += (e = std::exp(e - mx));
+    for (std::size_t j = 0; j < sc.size(); ++j)
+      for (uint32_t c = 0; c < dv; ++c)
+        want1[h * dv + c] += sc[j] / den * rows[j][c];
+
+    // Gated block-prefix read over 0..slot.
+    double bmx = block_sink[h];
+    std::vector<double> bsc(slot + 1);
+    for (uint32_t t = 0; t <= slot; ++t) {
+      double d = 0;
+      for (uint32_t i = 0; i < dk; ++i)
+        d += (double)q1[h * dk + i] * block_kv[t * dk + i];
+      bsc[t] = d * scale + rel_bias[h * 16 + (slot - t)];
+      bmx = std::max(bmx, bsc[t]);
+    }
+    double bden = std::exp(block_sink[h] - bmx);
+    for (uint32_t t = 0; t <= slot; ++t)
+      bden += (bsc[t] = std::exp(bsc[t] - bmx));
+    const double g = std::tanh((double)gate_raw[h] + gate_bias[h * 16 + slot]);
+    for (uint32_t t = 0; t <= slot; ++t)
+      for (uint32_t c = 0; c < dv; ++c)
+        want1[h * dv + c] += g * (bsc[t] / bden) * block_kv[t * dk + c];
+  }
+  Near(Host(out1, heads * dv), want1, 1e-5, "dfly_block_gated_attn");
 }
 
 void TestQuantizeQ4K() {
