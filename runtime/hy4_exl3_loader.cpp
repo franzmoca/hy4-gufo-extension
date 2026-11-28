@@ -67,7 +67,8 @@ void QuantizeRowQ8_0(const float* src, std::uint32_t cols, std::uint8_t* dst) {
 }
 
 bool Fail(std::string* error, const std::string& what) {
-  if (error) *error = what;
+  if (error)
+    *error = what;
   return false;
 }
 
@@ -81,9 +82,11 @@ std::unique_ptr<Model> Model::LoadExl3(const std::string& dir_path,
       max_context != 0 && max_context <= kWideContext ? kMaxChunk : 4096;
   m->shards_ = std::make_unique<Shards>();
   m->shards_->exl3_pack = exl3::Pack::Open(dir_path, error);
-  if (!m->shards_->exl3_pack) return nullptr;
+  if (!m->shards_->exl3_pack)
+    return nullptr;
   const exl3::Pack& pack = *m->shards_->exl3_pack;
-  if (!ReadConfigFromExl3(pack, &m->config_, error)) return nullptr;
+  if (!ReadConfigFromExl3(pack, &m->config_, error))
+    return nullptr;
   const Config& c = m->config_;
 
   // Open disk-backed EXL3 Engram table (ngram_embedding.safetensors).
@@ -110,8 +113,8 @@ std::unique_ptr<Model> Model::LoadExl3(const std::string& dir_path,
     // Verify all module trellis tensors sit contiguously in the same file,
     // and collect their [modules][cols][engram_dim] fp16 head biases.
     std::uint64_t total_rows = 0;
-    m->engram_exl3_bias_.assign(
-        c.engram_layers.size() * cols * c.engram_dim, 0);
+    m->engram_exl3_bias_.assign(c.engram_layers.size() * cols * c.engram_dim,
+                                0);
     for (std::size_t e = 0; e < c.engram_layers.size(); ++e) {
       const std::string pfx = "model.layers." +
                               std::to_string(c.engram_layers[e]) +
@@ -133,7 +136,8 @@ std::unique_ptr<Model> Model::LoadExl3(const std::string& dir_path,
     const auto& region = pack.Regions()[t0->file];
     m->engram_reader_ = EngramReader::Open(
         region.file_descriptor, t0->file_offset, total_rows, row_bytes, error);
-    if (!m->engram_reader_) return nullptr;
+    if (!m->engram_reader_)
+      return nullptr;
 
     m->engram_prime_inv_.resize(c.engram_primes.size(), 0);
     for (std::size_t i = 0; i < c.engram_primes.size(); ++i) {
@@ -179,7 +183,8 @@ std::unique_ptr<Model> Model::LoadExl3(const std::string& dir_path,
                           std::vector<std::uint64_t> dims,
                           Tensor* out) -> bool {
     void* dev = nullptr;
-    if (!dev_alloc(&dev, bytes)) return false;
+    if (!dev_alloc(&dev, bytes))
+      return false;
     if (hipMemcpyAsync(dev, src, bytes, hipMemcpyHostToDevice, m->stream_) !=
         hipSuccess)
       return Fail(error, "hy4 exl3: hipMemcpyAsync failed");
@@ -200,7 +205,8 @@ std::unique_ptr<Model> Model::LoadExl3(const std::string& dir_path,
                       bool required = true) -> bool {
     const auto* t = pack.Find(name);
     if (!t) {
-      if (required) return Fail(error, "hy4 exl3: missing tensor " + name);
+      if (required)
+        return Fail(error, "hy4 exl3: missing tensor " + name);
       return true;
     }
     const std::size_t n = t->Elements();
@@ -210,17 +216,19 @@ std::unique_ptr<Model> Model::LoadExl3(const std::string& dir_path,
                           std::move(dims), out);
     }
     std::vector<float> buf(n);
-    for (std::size_t i = 0; i < n; ++i) buf[i] = ToFloat(*t, i);
+    for (std::size_t i = 0; i < n; ++i)
+      buf[i] = ToFloat(*t, i);
     return upload_f32_vec(buf, std::move(dims), out);
   };
 
   auto load_plain_as_f16 = [&](const std::string& name, Tensor* out) -> bool {
     const auto* t = pack.Find(name);
-    if (!t) return Fail(error, "hy4 exl3: missing tensor " + name);
+    if (!t)
+      return Fail(error, "hy4 exl3: missing tensor " + name);
     std::vector<std::uint64_t> dims(t->shape.rbegin(), t->shape.rend());
     if (t->dtype == exl3::DType::kF16) {
-      return upload_bytes(t->data, t->size_bytes, HY4_TYPE_F16,
-                          std::move(dims), out);
+      return upload_bytes(t->data, t->size_bytes, HY4_TYPE_F16, std::move(dims),
+                          out);
     }
     if (t->dtype == exl3::DType::kBF16) {
       return upload_bytes(t->data, t->size_bytes, HY4_TYPE_BF16,
@@ -247,15 +255,23 @@ std::unique_ptr<Model> Model::LoadExl3(const std::string& dir_path,
     std::size_t tmp_q8_cap = 0;
     ~Staging() {
       for (int i = 0; i < 2; ++i) {
-        if (evt[i]) (void)hipEventDestroy(evt[i]);
-        if (dev[i]) (void)hipFree(dev[i]);
-        if (host[i]) (void)hipHostFree(host[i]);
+        if (evt[i])
+          (void)hipEventDestroy(evt[i]);
+        if (dev[i])
+          (void)hipFree(dev[i]);
+        if (host[i])
+          (void)hipHostFree(host[i]);
       }
-      if (offsets) (void)hipFree(offsets);
-      if (tmp_tiles) (void)hipFree(tmp_tiles);
-      if (tmp_suh) (void)hipFree(tmp_suh);
-      if (tmp_svh) (void)hipFree(tmp_svh);
-      if (tmp_q8) (void)hipFree(tmp_q8);
+      if (offsets)
+        (void)hipFree(offsets);
+      if (tmp_tiles)
+        (void)hipFree(tmp_tiles);
+      if (tmp_suh)
+        (void)hipFree(tmp_suh);
+      if (tmp_svh)
+        (void)hipFree(tmp_svh);
+      if (tmp_q8)
+        (void)hipFree(tmp_q8);
     }
   } stg;
   if (hipEventCreateWithFlags(&stg.evt[0], hipEventDisableTiming) !=
@@ -268,10 +284,12 @@ std::unique_ptr<Model> Model::LoadExl3(const std::string& dir_path,
 
   auto ensure_dev_buf = [&](void*& buf, std::size_t& cap,
                             std::size_t bytes) -> bool {
-    if (bytes <= cap) return true;
+    if (bytes <= cap)
+      return true;
     if (hipStreamSynchronize(m->stream_) != hipSuccess)
       return Fail(error, "hy4 exl3: sync before resize failed");
-    if (buf) (void)hipFree(buf);
+    if (buf)
+      (void)hipFree(buf);
     buf = nullptr;
     cap = 0;
     if (hipMalloc(&buf, bytes) != hipSuccess)
@@ -280,12 +298,15 @@ std::unique_ptr<Model> Model::LoadExl3(const std::string& dir_path,
     return true;
   };
   auto ensure_stage = [&](std::size_t bytes) -> bool {
-    if (bytes <= stg.cap) return true;
+    if (bytes <= stg.cap)
+      return true;
     if (hipStreamSynchronize(m->stream_) != hipSuccess)
       return Fail(error, "hy4 exl3: sync before stage resize failed");
     for (int i = 0; i < 2; ++i) {
-      if (stg.dev[i]) (void)hipFree(stg.dev[i]);
-      if (stg.host[i]) (void)hipHostFree(stg.host[i]);
+      if (stg.dev[i])
+        (void)hipFree(stg.dev[i]);
+      if (stg.host[i])
+        (void)hipHostFree(stg.host[i]);
       stg.dev[i] = nullptr;
       stg.host[i] = nullptr;
     }
@@ -300,10 +321,12 @@ std::unique_ptr<Model> Model::LoadExl3(const std::string& dir_path,
     return true;
   };
   auto ensure_offsets = [&](std::size_t count) -> bool {
-    if (count <= stg.offsets_cap) return true;
+    if (count <= stg.offsets_cap)
+      return true;
     if (hipStreamSynchronize(m->stream_) != hipSuccess)
       return Fail(error, "hy4 exl3: sync before offset resize failed");
-    if (stg.offsets) (void)hipFree(stg.offsets);
+    if (stg.offsets)
+      (void)hipFree(stg.offsets);
     stg.offsets = nullptr;
     stg.offsets_cap = 0;
     if (hipMalloc(&stg.offsets, count * sizeof(std::uint64_t)) != hipSuccess)
@@ -347,15 +370,16 @@ std::unique_ptr<Model> Model::LoadExl3(const std::string& dir_path,
     const std::size_t suh_bytes = std::size_t{in} * 2;
     const std::size_t svh_bytes = std::size_t{stored_out} * 2;
 
-    if (!ensure_stage(tile_bytes) || !ensure_offsets(1)) return false;
+    if (!ensure_stage(tile_bytes) || !ensure_offsets(1))
+      return false;
     if (hipEventSynchronize(stg.evt[0]) != hipSuccess)
       return Fail(error, "hy4 exl3: event sync failed for " + prefix);
     std::memcpy(stg.host[0], tr->data, tile_bytes);
     static constexpr std::uint64_t kZero = 0;
     if (hipMemcpyAsync(stg.dev[0], stg.host[0], tile_bytes,
                        hipMemcpyHostToDevice, m->stream_) != hipSuccess ||
-        hipMemcpyAsync(stg.offsets, &kZero, sizeof(kZero), hipMemcpyHostToDevice,
-                       m->stream_) != hipSuccess)
+        hipMemcpyAsync(stg.offsets, &kZero, sizeof(kZero),
+                       hipMemcpyHostToDevice, m->stream_) != hipSuccess)
       return Fail(error, "hy4 exl3: upload failed for " + prefix);
 
     if (expand_q8) {
@@ -385,16 +409,19 @@ std::unique_ptr<Model> Model::LoadExl3(const std::string& dir_path,
       const std::size_t full_q8 = exl3::rocm::Exl3Q8Bytes(ew);
       const std::size_t want_q8 = std::size_t{exp_out} * (in / 32) * 34;
       void* dev_q8 = nullptr;
-      if (!dev_alloc(&dev_q8, want_q8)) return false;
+      if (!dev_alloc(&dev_q8, want_q8))
+        return false;
       if (stored_out == exp_out) {
         if (!exl3::rocm::Exl3DequantizeQ8(ew, 0, dev_q8, m->stream_))
           return Fail(error, "hy4 exl3: Q8 expansion failed for " + prefix);
       } else {
-        if (!ensure_dev_buf(stg.tmp_q8, stg.tmp_q8_cap, full_q8)) return false;
+        if (!ensure_dev_buf(stg.tmp_q8, stg.tmp_q8_cap, full_q8))
+          return false;
         if (!exl3::rocm::Exl3DequantizeQ8(ew, 0, stg.tmp_q8, m->stream_) ||
             hipMemcpyAsync(dev_q8, stg.tmp_q8, want_q8, hipMemcpyDeviceToDevice,
                            m->stream_) != hipSuccess)
-          return Fail(error, "hy4 exl3: Q8 expansion/slice failed for " + prefix);
+          return Fail(error,
+                      "hy4 exl3: Q8 expansion/slice failed for " + prefix);
       }
       if (hipEventRecord(stg.evt[0], m->stream_) != hipSuccess)
         return Fail(error, "hy4 exl3: event record failed for " + prefix);
@@ -408,8 +435,7 @@ std::unique_ptr<Model> Model::LoadExl3(const std::string& dir_path,
     void* dev_tiles = nullptr;
     void* dev_suh = nullptr;
     void* dev_svh = nullptr;
-    if (!dev_alloc(&dev_tiles, tile_bytes) ||
-        !dev_alloc(&dev_suh, suh_bytes) ||
+    if (!dev_alloc(&dev_tiles, tile_bytes) || !dev_alloc(&dev_suh, suh_bytes) ||
         !dev_alloc(&dev_svh, svh_bytes))
       return false;
     if (hipMemcpyAsync(dev_suh, suh->data, suh_bytes, hipMemcpyHostToDevice,
@@ -446,8 +472,8 @@ std::unique_ptr<Model> Model::LoadExl3(const std::string& dir_path,
                                std::uint32_t exp_in, std::uint32_t exp_out,
                                Tensor* out) -> bool {
     const std::uint32_t ne = c.n_expert;
-    const std::string p0 = "model.layers." + std::to_string(il) +
-                           ".mlp.experts.0." + proj;
+    const std::string p0 =
+        "model.layers." + std::to_string(il) + ".mlp.experts.0." + proj;
     const auto* tr0 = pack.Find(p0 + ".trellis");
     if (!tr0 || tr0->shape.size() != 3 || tr0->dtype != exl3::DType::kI16)
       return Fail(error, "hy4 exl3: missing expert tensor " + p0);
@@ -468,8 +494,7 @@ std::unique_ptr<Model> Model::LoadExl3(const std::string& dir_path,
     void* dev_suh = nullptr;
     void* dev_svh = nullptr;
     if (!dev_alloc(&dev_tiles, total_tile_bytes) ||
-        !dev_alloc(&dev_suh, suh_bytes) ||
-        !dev_alloc(&dev_svh, svh_bytes))
+        !dev_alloc(&dev_suh, suh_bytes) || !dev_alloc(&dev_svh, svh_bytes))
       return false;
 
     // Resolve all 512 expert pointers up front.
@@ -522,7 +547,8 @@ std::unique_ptr<Model> Model::LoadExl3(const std::string& dir_path,
           }
         });
       }
-      for (auto& th : workers) th.join();
+      for (auto& th : workers)
+        th.join();
       if (hipMemcpyAsync(stg.dev[slot], h_dst, one_tile_bytes * cnt,
                          hipMemcpyHostToDevice, m->stream_) != hipSuccess)
         return Fail(error, "hy4 exl3: expert stage upload failed");
@@ -588,8 +614,8 @@ std::unique_ptr<Model> Model::LoadExl3(const std::string& dir_path,
       for (unsigned tid = 0; tid < n_threads; ++tid) {
         threads.emplace_back([&, tid] {
           std::vector<float> row(std::size_t{groups} * 256);
-          const std::uint32_t begin =
-              static_cast<std::uint32_t>(std::size_t{c.n_vocab} * tid / n_threads);
+          const std::uint32_t begin = static_cast<std::uint32_t>(
+              std::size_t{c.n_vocab} * tid / n_threads);
           const std::uint32_t end = static_cast<std::uint32_t>(
               std::size_t{c.n_vocab} * (tid + 1) / n_threads);
           for (std::uint32_t v = begin; v < end; ++v) {
@@ -604,7 +630,8 @@ std::unique_ptr<Model> Model::LoadExl3(const std::string& dir_path,
           }
         });
       }
-      for (auto& th : threads) th.join();
+      for (auto& th : threads)
+        th.join();
     } else if (const auto* emb_w = pack.Find("model.embed_tokens.weight")) {
       std::vector<float> row(c.n_embd);
       for (std::uint32_t v = 0; v < c.n_vocab; ++v) {
@@ -639,9 +666,9 @@ std::unique_ptr<Model> Model::LoadExl3(const std::string& dir_path,
     const std::uint32_t dk = c.kv_lora + c.n_rot;
     const std::uint32_t nope = c.head_k - c.n_rot;
 
-    const char* ffn_post_name =
-        i < c.n_dense_lead ? "mlp.post_fc2_norm.weight"
-                           : "mlp.combine_output_norm.weight";
+    const char* ffn_post_name = i < c.n_dense_lead
+                                    ? "mlp.post_fc2_norm.weight"
+                                    : "mlp.combine_output_norm.weight";
 
     bool ok =
         load_f32(lp + "input_layernorm.weight", &l.attn_norm) &&
@@ -667,9 +694,11 @@ std::unique_ptr<Model> Model::LoadExl3(const std::string& dir_path,
         load_f32(lp + "hc_mlp_layer.hc_pre.hc_scale", &l.hc_ffn_scale) &&
         load_f32(lp + "post_attention_layernorm.weight", &l.ffn_norm) &&
         load_f32(lp + ffn_post_name, &l.ffn_post_norm);
-    if (!ok) return nullptr;
+    if (!ok)
+      return nullptr;
 
-    // Split kv_b_proj [heads * (nope + head_v), kv_lora] into wk_b and wv_b (Q8_0).
+    // Split kv_b_proj [heads * (nope + head_v), kv_lora] into wk_b and wv_b
+    // (Q8_0).
     {
       const auto* kvb = pack.Find(lp + "self_attn.kv_b_proj.weight");
       if (!kvb || kvb->shape.size() != 2 ||
@@ -699,22 +728,23 @@ std::unique_ptr<Model> Model::LoadExl3(const std::string& dir_path,
               for (std::uint32_t k0 = 0; k0 < nope; ++k0) {
                 tmp_kb[k0] = ToFloat(*kvb, (h_off + k0) * c.kv_lora + r);
               }
-              QuantizeRowQ8_0(
-                  tmp_kb.data(), nope,
-                  kb_q8.data() + (std::size_t{h} * c.kv_lora + r) * kb_row_bytes);
+              QuantizeRowQ8_0(tmp_kb.data(), nope,
+                              kb_q8.data() + (std::size_t{h} * c.kv_lora + r) *
+                                                 kb_row_bytes);
             }
             for (std::uint32_t r = 0; r < c.head_v; ++r) {
               for (std::uint32_t k0 = 0; k0 < c.kv_lora; ++k0) {
                 tmp_vb[k0] = ToFloat(*kvb, (h_off + nope + r) * c.kv_lora + k0);
               }
-              QuantizeRowQ8_0(
-                  tmp_vb.data(), c.kv_lora,
-                  vb_q8.data() + (std::size_t{h} * c.head_v + r) * vb_row_bytes);
+              QuantizeRowQ8_0(tmp_vb.data(), c.kv_lora,
+                              vb_q8.data() + (std::size_t{h} * c.head_v + r) *
+                                                 vb_row_bytes);
             }
           }
         });
       }
-      for (auto& th : kv_workers) th.join();
+      for (auto& th : kv_workers)
+        th.join();
       if (!upload_bytes(kb_q8.data(), kb_q8.size(), HY4_TYPE_Q8_0,
                         {nope, c.kv_lora, heads}, &l.wk_b) ||
           !upload_bytes(vb_q8.data(), vb_q8.size(), HY4_TYPE_Q8_0,
@@ -730,27 +760,28 @@ std::unique_ptr<Model> Model::LoadExl3(const std::string& dir_path,
            load_exl3_linear(lp + "mlp.down_proj", c.n_ff_dense, c.n_embd,
                             &l.ffn_down);
     } else {
-      ok = load_plain_as_f16(lp + "mlp.gate.weight", &l.gate_inp) &&
-           load_f32(lp + "mlp.gate.e_score_correction_bias", &l.exp_bias,
-                    false) &&
-           load_exl3_linear(lp + "mlp.routed_expert_down_proj", c.n_embd,
-                            c.n_latent, &l.routed_down) &&
-           load_exl3_linear(lp + "mlp.routed_expert_up_proj", c.n_latent,
-                            c.n_embd, &l.routed_up) &&
-           load_exl3_experts(i, "gate_proj", c.n_latent, c.n_ff_exp,
-                             &l.gate_exps) &&
-           load_exl3_experts(i, "up_proj", c.n_latent, c.n_ff_exp,
-                             &l.up_exps) &&
-           load_exl3_experts(i, "down_proj", c.n_ff_exp, c.n_latent,
-                             &l.down_exps) &&
-           load_exl3_linear(lp + "mlp.shared_experts.gate_proj", c.n_embd,
-                            c.n_ff_exp, &l.gate_shexp) &&
-           load_exl3_linear(lp + "mlp.shared_experts.up_proj", c.n_embd,
-                            c.n_ff_exp, &l.up_shexp) &&
-           load_exl3_linear(lp + "mlp.shared_experts.down_proj", c.n_ff_exp,
-                            c.n_embd, &l.down_shexp);
+      ok =
+          load_plain_as_f16(lp + "mlp.gate.weight", &l.gate_inp) &&
+          load_f32(lp + "mlp.gate.e_score_correction_bias", &l.exp_bias,
+                   false) &&
+          load_exl3_linear(lp + "mlp.routed_expert_down_proj", c.n_embd,
+                           c.n_latent, &l.routed_down) &&
+          load_exl3_linear(lp + "mlp.routed_expert_up_proj", c.n_latent,
+                           c.n_embd, &l.routed_up) &&
+          load_exl3_experts(i, "gate_proj", c.n_latent, c.n_ff_exp,
+                            &l.gate_exps) &&
+          load_exl3_experts(i, "up_proj", c.n_latent, c.n_ff_exp, &l.up_exps) &&
+          load_exl3_experts(i, "down_proj", c.n_ff_exp, c.n_latent,
+                            &l.down_exps) &&
+          load_exl3_linear(lp + "mlp.shared_experts.gate_proj", c.n_embd,
+                           c.n_ff_exp, &l.gate_shexp) &&
+          load_exl3_linear(lp + "mlp.shared_experts.up_proj", c.n_embd,
+                           c.n_ff_exp, &l.up_shexp) &&
+          load_exl3_linear(lp + "mlp.shared_experts.down_proj", c.n_ff_exp,
+                           c.n_embd, &l.down_shexp);
     }
-    if (!ok) return nullptr;
+    if (!ok)
+      return nullptr;
 
     if (c.has_indexer[i]) {
       const std::string ip = lp + "self_attn.compressed_indexer.";
@@ -763,7 +794,8 @@ std::unique_ptr<Model> Model::LoadExl3(const std::string& dir_path,
            load_exl3_linear(ip + "query_projection", c.q_lora,
                             c.idx_heads * c.idx_dim, &l.idx_q_b) &&
            load_f32(ip + "head_weight_projection.weight", &l.idx_proj);
-      if (!ok) return nullptr;
+      if (!ok)
+        return nullptr;
     }
 
     if (c.EngramIndex(i) >= 0) {
@@ -775,11 +807,12 @@ std::unique_ptr<Model> Model::LoadExl3(const std::string& dir_path,
       const auto* nk = pack.Find(ep + "norm_key.weight");
       const auto* nq = pack.Find(ep + "norm_query.weight");
       if (!kp_w || !vp_w || !kp_b || !vp_b || !nk || !nq) {
-        Fail(error, "hy4 exl3: missing Engram tensors at layer " +
-                        std::to_string(i));
+        Fail(error,
+             "hy4 exl3: missing Engram tensors at layer " + std::to_string(i));
         return nullptr;
       }
-      // Fuse key_proj + value_proj into engram_kv [(hc+1)*n_embd, width] as Q8_0.
+      // Fuse key_proj + value_proj into engram_kv [(hc+1)*n_embd, width] as
+      // Q8_0.
       const std::uint32_t width = c.EngramCols() * c.engram_dim;
       const std::uint32_t out_rows = (c.hc + 1) * c.n_embd;
       const std::size_t row_q8 = (width / 32) * 34;
@@ -800,7 +833,8 @@ std::unique_ptr<Model> Model::LoadExl3(const std::string& dir_path,
                         {width, out_rows}, &l.engram_kv))
         return nullptr;
 
-      // Fuse key_proj.bias + value_proj.bias into engram_kv_b [hc+1, n_embd] F32.
+      // Fuse key_proj.bias + value_proj.bias into engram_kv_b [hc+1, n_embd]
+      // F32.
       std::vector<float> kv_b(out_rows);
       for (std::uint32_t r = 0; r < c.hc * c.n_embd; ++r)
         kv_b[r] = ToFloat(*kp_b, r);
@@ -828,7 +862,8 @@ std::unique_ptr<Model> Model::LoadExl3(const std::string& dir_path,
     Fail(error, "hy4 exl3: final upload sync failed");
     return nullptr;
   }
-  if (!m->AllocScratch(error)) return nullptr;
+  if (!m->AllocScratch(error))
+    return nullptr;
   std::fprintf(stderr, "hy4 exl3: %.2f GiB resident\n",
                m->resident_bytes_ / 1073741824.0);
   return m;

@@ -127,7 +127,7 @@ HY4_EXL3_HD inline std::uint32_t Mul1ByteSum(std::uint32_t state) {
 
 /// v_alignbit_b32: the low 32 bits of (hi:lo) >> (s mod 32).
 HY4_EXL3_HD inline std::uint32_t AlignBit(std::uint32_t hi, std::uint32_t lo,
-                                           std::uint32_t s) {
+                                          std::uint32_t s) {
 #if defined(__HIP_DEVICE_COMPILE__)
   return __builtin_amdgcn_alignbit(hi, lo, s);
 #else
@@ -156,8 +156,8 @@ struct LaneWindow {
 /// The stream is big-endian within each dword: bit 0 is the dword's MSB.
 template<int K>
 HY4_EXL3_HD inline void LaneStates(std::uint32_t w0, std::uint32_t w1,
-                                    std::uint32_t w2, int shift,
-                                    std::uint32_t st[8]) {
+                                   std::uint32_t w2, int shift,
+                                   std::uint32_t st[8]) {
   const std::uint32_t a0 = AlignBit(w0, w1, 32 - shift);
   const std::uint32_t a1 = AlignBit(w1, w2, 32 - shift);
   const std::uint32_t a2 = (shift == 32) ? 0U : (w2 << shift);
@@ -188,8 +188,7 @@ HY4_EXL3_HD inline void TilePosition(int i, int* row, int* col) {
 
 /// Symbol jj (mod 160) of an n-gram row, LSB-first after the scale word.
 template<int K>
-HY4_EXL3_HD inline std::uint32_t NgramSymbol(const std::uint16_t* row,
-                                              int jj) {
+HY4_EXL3_HD inline std::uint32_t NgramSymbol(const std::uint16_t* row, int jj) {
   constexpr int kWords = 10 * K;
   const int j =
       (jj + static_cast<int>(kNgramRowDim)) % static_cast<int>(kNgramRowDim);

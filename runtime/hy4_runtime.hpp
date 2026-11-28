@@ -204,7 +204,8 @@ private:
   void* blas_ = nullptr;  // hipblasHandle_t
   void* gemv_scratch_ = nullptr;                 // hy4_gemv's, for stream_
   exl3::rocm::Exl3Scratch exl3_scratch_{};       // shared EXL3 scratch
-  std::unique_ptr<EngramReader> engram_reader_;  // FP8 or EXL3 rows, direct reads
+  std::unique_ptr<EngramReader>
+      engram_reader_;  // FP8 or EXL3 rows, direct reads
   // EXL3 Engram trellis metadata (when engram_exl3_k_ > 0).
   int engram_exl3_k_ = 0;
   // [modules][cols][engram_dim] fp16 biases for EXL3 Engram decoding.

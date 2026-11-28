@@ -168,7 +168,8 @@ void Detection() {
          "no config.json: no context length");
   WriteText(dir.path() / "config.json",
             R"({"model_type":"hy_v4_flash","max_position_embeddings":4096})");
-  Expect(!fmt::IsHy4FlashExl3Pack(dir.path()), "unquantized checkpoint rejected");
+  Expect(!fmt::IsHy4FlashExl3Pack(dir.path()),
+         "unquantized checkpoint rejected");
   Expect(fmt::PackContextLength(dir.path()) == 4096,
          "context length without text_config");
   WriteText(dir.path() / "config.json",

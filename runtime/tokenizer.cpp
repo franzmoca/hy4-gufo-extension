@@ -314,12 +314,14 @@ std::unique_ptr<Tokenizer> Tokenizer::LoadFromDirectory(
     const std::filesystem::path& directory, std::string* error,
     bool canonicalize_specials) {
   auto fail = [&](const std::string& msg) -> std::unique_ptr<Tokenizer> {
-    if (error) *error = msg;
+    if (error)
+      *error = msg;
     return nullptr;
   };
   auto read_text = [](const std::filesystem::path& p) -> std::string {
     std::ifstream in(p, std::ios::binary);
-    if (!in) return {};
+    if (!in)
+      return {};
     std::ostringstream s;
     s << in.rdbuf();
     return s.str();
@@ -389,7 +391,8 @@ std::unique_ptr<Tokenizer> Tokenizer::LoadFromDirectory(
       suffix = StartSuffix(t->tokens_[static_cast<std::size_t>(t->bos_)]);
     }
     for (std::size_t i = 0; !suffix && i < t->tokens_.size(); ++i) {
-      if (is_special[i]) suffix = StartSuffix(t->tokens_[i]);
+      if (is_special[i])
+        suffix = StartSuffix(t->tokens_[i]);
     }
     if (!suffix) {
       return fail("hy4: tokenizer.json has no <｜hy_start…｜> special token");
@@ -404,7 +407,8 @@ std::unique_ptr<Tokenizer> Tokenizer::LoadFromDirectory(
         rewrites.emplace(std::move(from), std::move(to));
       }
       for (std::size_t i = 0; i < t->tokens_.size(); ++i) {
-        if (!is_special[i]) continue;
+        if (!is_special[i])
+          continue;
         if (const auto it = rewrites.find(t->tokens_[i]); it != rewrites.end())
           t->tokens_[i] = it->second;
       }
@@ -415,7 +419,8 @@ std::unique_ptr<Tokenizer> Tokenizer::LoadFromDirectory(
   t->specials_by_byte_.resize(256);
   for (std::size_t i = 0; i < t->tokens_.size(); ++i) {
     const auto id = static_cast<std::int32_t>(i);
-    if (!t->tokens_[i].empty()) t->token_to_id_.emplace(t->tokens_[i], id);
+    if (!t->tokens_[i].empty())
+      t->token_to_id_.emplace(t->tokens_[i], id);
     if (is_special[i] && !t->tokens_[i].empty()) {
       t->special_[i] = true;
       t->specials_by_byte_[static_cast<std::uint8_t>(t->tokens_[i][0])]

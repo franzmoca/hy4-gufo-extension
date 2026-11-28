@@ -48,7 +48,7 @@ struct Model::Scratch {
   float* engram_valid_host = nullptr;   // [modules][chunk][cols]
   float* engram_any_host = nullptr;     // [modules][chunk]
   std::uint8_t* engram_rows = nullptr;
-  float* engram_f32_rows = nullptr;     // [modules][chunk][cols][d] (EXL3)
+  float* engram_f32_rows = nullptr;  // [modules][chunk][cols][d] (EXL3)
   float* engram_valid = nullptr;
   float* engram_any = nullptr;
   float* engram_normed = nullptr;  // [chunk][cols * d]

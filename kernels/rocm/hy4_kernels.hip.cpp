@@ -1689,8 +1689,9 @@ __global__ void EngramRows(const uint8_t* rows, const float* valid, const float*
   }
 }
 
-__global__ void EngramRowsF32(const float* rows, const float* valid, const float* norm_w, float* out,
-                              uint32_t cols, uint32_t d, float eps) {
+__global__ void EngramRowsF32(const float* rows, const float* valid,
+                              const float* norm_w, float* out, uint32_t cols,
+                              uint32_t d, float eps) {
   __shared__ float scratch[32];
   const uint32_t t = blockIdx.y;
   const uint32_t c = blockIdx.x;
@@ -1705,7 +1706,8 @@ __global__ void EngramRowsF32(const float* rows, const float* valid, const float
   const float scale = rsqrtf(ss / (float)d + eps);
   if (threadIdx.x < d) {
     out[((uint64_t)t * cols + c) * d + threadIdx.x] =
-        v * scale * norm_w[(uint64_t)c * d + threadIdx.x] * valid[(uint64_t)t * cols + c];
+        v * scale * norm_w[(uint64_t)c * d + threadIdx.x] *
+        valid[(uint64_t)t * cols + c];
   }
 }
 
@@ -3854,11 +3856,16 @@ int hy4_engram_rows(const uint8_t* rows, const float* valid, const float* norm_w
   return Status();
 }
 
-int hy4_engram_rows_f32(const float* rows, const float* valid, const float* norm_w, float* out, uint32_t n,
-                        uint32_t cols, uint32_t d, float eps, hipStream_t stream) {
-  if (n == 0) return 0;
-  if (d > 128) return 1;
-  EngramRowsF32<<<dim3(cols, n), 128, 0, stream>>>(rows, valid, norm_w, out, cols, d, eps);
+int hy4_engram_rows_f32(const float* rows, const float* valid,
+                        const float* norm_w, float* out, uint32_t n,
+                        uint32_t cols, uint32_t d, float eps,
+                        hipStream_t stream) {
+  if (n == 0)
+    return 0;
+  if (d > 128)
+    return 1;
+  EngramRowsF32<<<dim3(cols, n), 128, 0, stream>>>(rows, valid, norm_w, out,
+                                                   cols, d, eps);
   return Status();
 }
 

@@ -17,7 +17,16 @@
 
 namespace gufo::models::hy4_flash::exl3 {
 
-enum class DType : std::uint8_t { kF16, kBF16, kF32, kI16, kI32, kI64, kU8, kF8E4M3 };
+enum class DType : std::uint8_t {
+  kF16,
+  kBF16,
+  kF32,
+  kI16,
+  kI32,
+  kI64,
+  kU8,
+  kF8E4M3
+};
 
 struct PackTensor {
   std::string name;
