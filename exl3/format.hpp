@@ -3,7 +3,8 @@
 // codec. Adapted from Crucible (engine/exl3/kernels/lane_window.h,
 // engine/exl3/kernels/exl3_gemv.h, engine/layers/ple_row_codec.h),
 // Copyright 2026 jaedync, Apache-2.0. The format is ExLlamaV3's,
-// Copyright (c) 2025 Turboderp, MIT. See THIRD_PARTY_NOTICES.md.
+// Copyright (c) 2025 Turboderp, MIT. See
+// LICENSES/crucible.txt and LICENSES/exllamav3.txt.
 #ifndef HY4FLASH_EXL3_FORMAT_HPP_
 #define HY4FLASH_EXL3_FORMAT_HPP_
 

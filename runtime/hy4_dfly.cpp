@@ -262,6 +262,10 @@ struct Drafter::HostIo {
   std::int32_t pos[kMaxSessions * kBlock];
   std::int32_t prev[kMaxSessions];
   std::int32_t ac_pos[kMaxSessions];
+  // Slot 0's block-key inputs, apart from prev/ac_pos: their copies are still
+  // queued when slot 1 rewrites those.
+  std::int32_t prev0[kMaxSessions];
+  std::int32_t ac_pos0[kMaxSessions];
   float conf[kMaxSessions];
   std::int32_t best[kMaxSessions];
   std::int32_t* table_new;  // [kMaxSessions * table_capacity_] pinned
@@ -824,7 +828,8 @@ bool Drafter::DraftBatch(std::span<const Session* const> sessions,
   const Weights& tw = target_.weights();
   Buffers& b = *buf_;
   hipStream_t st = target_.stream();
-  const Exec ex{st, target_.blas_, false, target_.gemv_scratch_};
+  const Exec ex{st, target_.blas_, false, target_.gemv_scratch_,
+                target_.exl3_scratch_.xh ? &target_.exl3_scratch_ : nullptr};
   // Session s's block is rows s * B .. s * B + B - 1.
   const std::uint32_t n = ns * B;
   ++batches_;
@@ -995,15 +1000,15 @@ bool Drafter::DraftBatch(std::span<const Session* const> sessions,
   // [norm(b.xn[0]); norm(E(anchor))] so slots k >= 1 can attend to slot 0.
   if (has_ac_) {
     for (std::uint32_t s = 0; s < ns; ++s) {
-      io.prev[s] = anchors[s];
-      io.ac_pos[s] = io.pos[s * B + 0];
+      io.prev0[s] = anchors[s];
+      io.ac_pos0[s] = io.pos[s * B + 0];
       HY4_CHECK(hipMemcpyAsync(
           b.hs + std::size_t{s} * kHidden, b.xn + std::size_t{s} * B * kHidden,
           kHidden * sizeof(float), hipMemcpyDeviceToDevice, st));
     }
-    HY4_CHECK(hipMemcpyAsync(b.prev, io.prev, ns * sizeof(std::int32_t),
+    HY4_CHECK(hipMemcpyAsync(b.prev, io.prev0, ns * sizeof(std::int32_t),
                              hipMemcpyHostToDevice, st));
-    HY4_CHECK(hipMemcpyAsync(b.ac_pos, io.ac_pos, ns * sizeof(std::int32_t),
+    HY4_CHECK(hipMemcpyAsync(b.ac_pos, io.ac_pos0, ns * sizeof(std::int32_t),
                              hipMemcpyHostToDevice, st));
     HY4_CHECK(hy4_embed_q8_0(tw.tok_embd.data, b.prev, ns, kHidden, b.y, st));
     HY4_CHECK(hy4_rms_norm_pair_cat(b.hs, corr_hnorm_.f32(), b.y,

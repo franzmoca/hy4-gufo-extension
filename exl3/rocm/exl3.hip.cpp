@@ -2,7 +2,7 @@
 // GEMV structure are adapted from Crucible (engine/exl3/exl3.h,
 // engine/exl3/kernels/exl3_gemv.h, engine/gfx1151/common.h), Copyright 2026
 // jaedync, Apache-2.0; the format is ExLlamaV3's (MIT). See
-// THIRD_PARTY_NOTICES.md.
+// LICENSES/crucible.txt and LICENSES/exllamav3.txt.
 //
 // Decode path, per 16x16 tile and lane t: lane t owns ring positions
 // 8t..8t+7, i.e. rows {r0, r0+1, r0+8, r0+9} of columns {c0, c0+8} with

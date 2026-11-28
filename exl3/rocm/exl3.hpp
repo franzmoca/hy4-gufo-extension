@@ -1,7 +1,7 @@
 // HIP launchers of the EXL3 trellis linears. Exl3FrontTile is adapted from
 // Crucible (engine/exl3/front_order.h, FrontTile), Copyright 2026 jaedync,
 // Apache-2.0. The format is ExLlamaV3's, Copyright (c) 2025 Turboderp, MIT.
-// See THIRD_PARTY_NOTICES.md.
+// See LICENSES/crucible.txt and LICENSES/exllamav3.txt.
 #ifndef HY4FLASH_EXL3_ROCM_EXL3_HPP_
 #define HY4FLASH_EXL3_ROCM_EXL3_HPP_
 

@@ -388,6 +388,14 @@ bool ReadConfigFromExl3(const exl3::Pack& pack, Config* c, std::string* error) {
                         ? emb_per_ngram / c->engram_heads_per_ngram
                         : 0;
     c->engram_pad = static_cast<std::uint32_t>(tc.member_size("engram_pad_id"));
+    if (c->engram_ngram < 2 || c->engram_heads_per_ngram == 0 ||
+        c->engram_dim == 0 ||
+        c->engram_dim * c->engram_heads_per_ngram != emb_per_ngram) {
+      if (error) {
+        *error = "config.json has incomplete Engram dimensions";
+      }
+      return false;
+    }
     const std::uint32_t cols = c->EngramCols();
 
     // Read per-layer multipliers, primes and offsets from

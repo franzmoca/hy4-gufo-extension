@@ -71,6 +71,49 @@ std::optional<std::string> StartSuffix(std::string_view token) {
       kPrefix.size(), token.size() - kPrefix.size() - kTail.size()));
 }
 
+// Rewrites the special tokens spelled with `suffix` to the canonical suffix.
+// Returns the first canonical spelling the vocabulary already holds, which
+// would leave two ids with one spelling, or nothing on success.
+template<typename IsSpecial>
+std::optional<std::string> CanonicalizeSuffix(std::vector<std::string>& tokens,
+                                              std::string_view suffix,
+                                              IsSpecial is_special) {
+  std::unordered_map<std::string, std::string> rewrites;
+  rewrites.reserve(std::size(kSuffixedTokens));
+  for (const auto& entry : kSuffixedTokens) {
+    std::string from;
+    from.reserve(entry.prefix.size() + suffix.size() + entry.tail.size());
+    from.append(entry.prefix).append(suffix).append(entry.tail);
+    std::string to;
+    to.reserve(entry.prefix.size() + kCanonicalSuffix.size() +
+               entry.tail.size());
+    to.append(entry.prefix).append(kCanonicalSuffix).append(entry.tail);
+    rewrites.emplace(std::move(from), std::move(to));
+  }
+  std::vector<std::pair<std::size_t, std::string>> updates;
+  std::unordered_set<std::string_view> targets;
+  updates.reserve(rewrites.size());
+  targets.reserve(rewrites.size());
+  for (std::size_t i = 0; i < tokens.size(); ++i) {
+    if (!is_special(i)) {
+      continue;
+    }
+    if (const auto it = rewrites.find(tokens[i]); it != rewrites.end()) {
+      updates.emplace_back(i, it->second);
+      targets.insert(it->second);
+    }
+  }
+  for (const std::string& token : tokens) {
+    if (targets.contains(token)) {
+      return token;
+    }
+  }
+  for (auto& [index, canonical] : updates) {
+    tokens[index] = std::move(canonical);
+  }
+  return std::nullopt;
+}
+
 bool GptPrintable(std::uint32_t b) { return (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255); }
 
 std::uint32_t ByteToCodepoint(std::uint8_t b) {
@@ -223,39 +266,9 @@ std::unique_ptr<Tokenizer> Tokenizer::Load(const core::GgufReader& reader,
       return fail("hy4: GGUF vocabulary has no <｜hy_start…｜> special token");
     }
     if (*suffix != kCanonicalSuffix) {
-      std::unordered_map<std::string, std::string> rewrites;
-      rewrites.reserve(std::size(kSuffixedTokens));
-      for (const auto& entry : kSuffixedTokens) {
-        std::string from;
-        from.reserve(entry.prefix.size() + suffix->size() + entry.tail.size());
-        from.append(entry.prefix).append(*suffix).append(entry.tail);
-        std::string to;
-        to.reserve(entry.prefix.size() + kCanonicalSuffix.size() +
-                   entry.tail.size());
-        to.append(entry.prefix).append(kCanonicalSuffix).append(entry.tail);
-        rewrites.emplace(std::move(from), std::move(to));
-      }
-      std::vector<std::pair<std::size_t, std::string>> updates;
-      std::unordered_set<std::string_view> targets;
-      updates.reserve(rewrites.size());
-      targets.reserve(rewrites.size());
-      for (std::size_t i = 0; i < t->tokens_.size(); ++i) {
-        if (!is_special_id(i)) {
-          continue;
-        }
-        if (const auto it = rewrites.find(t->tokens_[i]);
-            it != rewrites.end()) {
-          updates.emplace_back(i, it->second);
-          targets.insert(it->second);
-        }
-      }
-      for (const std::string& token : t->tokens_) {
-        if (targets.contains(token)) {
-          return fail("hy4: GGUF already contains canonical token " + token);
-        }
-      }
-      for (auto& [index, canonical] : updates) {
-        t->tokens_[index] = std::move(canonical);
+      if (const auto clash =
+              CanonicalizeSuffix(t->tokens_, *suffix, is_special_id)) {
+        return fail("hy4: GGUF already contains canonical token " + *clash);
       }
     }
   }
@@ -377,10 +390,16 @@ std::unique_ptr<Tokenizer> Tokenizer::LoadFromDirectory(
       const auto cfg = json::parse(cfg_text);
       const json::Value* tc = cfg.find("text_config");
       const json::Value& src = (tc && tc->is_object()) ? *tc : cfg;
-      if (const auto* b = src.find("bos_token_id"); b && !b->is_null())
-        t->bos_ = static_cast<std::int32_t>(b->as_size());
-      if (const auto* e = src.find("eos_token_id"); e && !e->is_null())
-        t->eos_ = static_cast<std::int32_t>(e->as_size());
+      // A token id is a number or, in some HF configs, a list of them: take
+      // the first. Anything else keeps the default.
+      const auto token_id = [](const json::Value* v, std::int32_t* out) {
+        if (v && v->is_array() && !v->items().empty())
+          v = &v->items().front();
+        if (v && v->is_number())
+          *out = static_cast<std::int32_t>(v->as_size());
+      };
+      token_id(src.find("bos_token_id"), &t->bos_);
+      token_id(src.find("eos_token_id"), &t->eos_);
     } catch (const std::exception&) {
     }
   }
@@ -398,19 +417,11 @@ std::unique_ptr<Tokenizer> Tokenizer::LoadFromDirectory(
       return fail("hy4: tokenizer.json has no <｜hy_start…｜> special token");
     }
     if (*suffix != kCanonicalSuffix) {
-      std::unordered_map<std::string, std::string> rewrites;
-      for (const auto& entry : kSuffixedTokens) {
-        std::string from;
-        from.append(entry.prefix).append(*suffix).append(entry.tail);
-        std::string to;
-        to.append(entry.prefix).append(kCanonicalSuffix).append(entry.tail);
-        rewrites.emplace(std::move(from), std::move(to));
-      }
-      for (std::size_t i = 0; i < t->tokens_.size(); ++i) {
-        if (!is_special[i])
-          continue;
-        if (const auto it = rewrites.find(t->tokens_[i]); it != rewrites.end())
-          t->tokens_[i] = it->second;
+      if (const auto clash = CanonicalizeSuffix(
+              t->tokens_, *suffix,
+              [&](std::size_t i) { return is_special[i]; })) {
+        return fail("hy4: tokenizer.json already contains canonical token " +
+                    *clash);
       }
     }
   }

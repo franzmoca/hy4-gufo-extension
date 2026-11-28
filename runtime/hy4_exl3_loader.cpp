@@ -125,6 +125,11 @@ std::unique_ptr<Model> Model::LoadExl3(const std::string& dir_path,
         Fail(error, "hy4 exl3: Engram trellis shards are not contiguous");
         return nullptr;
       }
+      if (tr->dtype != exl3::DType::kI16 || tr->shape.size() != 2 ||
+          tr->shape[1] != row_words) {
+        Fail(error, "hy4 exl3: Engram trellis rows differ in " + pfx);
+        return nullptr;
+      }
       total_rows += tr->shape[0];
       if (const auto* hb = pack.Find(pfx + "head_bias");
           hb && hb->dtype == exl3::DType::kF16 &&
@@ -132,6 +137,16 @@ std::unique_ptr<Model> Model::LoadExl3(const std::string& dir_path,
         std::memcpy(m->engram_exl3_bias_.data() + e * cols * c.engram_dim,
                     hb->data, std::size_t{cols} * c.engram_dim * 2);
       }
+    }
+    // Every hashed row, offset + [0, prime), must lie in the table.
+    std::uint64_t hashed_rows = 0;
+    for (std::size_t i = 0; i < c.engram_primes.size(); ++i)
+      hashed_rows = std::max<std::uint64_t>(
+          hashed_rows, std::uint64_t{c.engram_offsets[i]} + c.engram_primes[i]);
+    if (hashed_rows > total_rows) {
+      Fail(error, "hy4 exl3: Engram table has " + std::to_string(total_rows) +
+                      " rows, the hashes reach " + std::to_string(hashed_rows));
+      return nullptr;
     }
     const auto& region = pack.Regions()[t0->file];
     m->engram_reader_ = EngramReader::Open(
@@ -362,8 +377,13 @@ std::unique_ptr<Model> Model::LoadExl3(const std::string& dir_path,
                              ", out=" + std::to_string(stored_out) +
                              ", k=" + std::to_string(k) + ")");
     }
-    const bool expand_q8 = (k > exl3::kMaxTileK) || (stored_out != exp_out) ||
-                           (in % 128 != 0) || (stored_out % 128 != 0);
+    // Both the native kernels and the Q8_0 expansion work on 128x128 blocks.
+    if (in % 128 != 0 || stored_out % 128 != 0) {
+      return Fail(error, "hy4 exl3: " + prefix + " is " + std::to_string(in) +
+                             "x" + std::to_string(stored_out) +
+                             ", not a multiple of 128");
+    }
+    const bool expand_q8 = (k > exl3::kMaxTileK) || (stored_out != exp_out);
     const int front =
         expand_q8 ? 0 : exl3::rocm::Exl3DecodeSplits(in, stored_out, false);
     const std::size_t tile_bytes = tr->size_bytes;
@@ -600,6 +620,13 @@ std::unique_ptr<Model> Model::LoadExl3(const std::string& dir_path,
           static_cast<std::uint32_t>(emb_signs->shape[0]);
       const std::uint32_t row_words =
           static_cast<std::uint32_t>(emb_tr->shape[1]);
+      if (emb_tr->shape[0] < c.n_vocab || groups == 0 ||
+          std::uint64_t{groups} * 256 != c.n_embd || row_words % groups != 0 ||
+          (row_words / groups - 1) % 16 != 0 || row_words / groups < 17 ||
+          (row_words / groups - 1) / 16 > exl3::kMaxDequantK) {
+        Fail(error, "hy4 exl3: model.embed_tokens does not match the config");
+        return nullptr;
+      }
       const std::uint32_t grp_words = row_words / groups;
       const int k_emb = static_cast<int>((grp_words - 1) / 16);
       const auto* tr_ptr = static_cast<const std::uint16_t*>(emb_tr->data);
@@ -633,6 +660,10 @@ std::unique_ptr<Model> Model::LoadExl3(const std::string& dir_path,
       for (auto& th : threads)
         th.join();
     } else if (const auto* emb_w = pack.Find("model.embed_tokens.weight")) {
+      if (emb_w->Elements() < std::size_t{c.n_vocab} * c.n_embd) {
+        Fail(error, "hy4 exl3: model.embed_tokens.weight is too small");
+        return nullptr;
+      }
       std::vector<float> row(c.n_embd);
       for (std::uint32_t v = 0; v < c.n_vocab; ++v) {
         for (std::uint32_t d = 0; d < c.n_embd; ++d)
