@@ -869,8 +869,13 @@ bool Session::Evaluate(std::span<const std::int32_t> tokens,
   } reset{prompt_pass_};
   if (logits) logits->clear();
   std::vector<float> part;
+  // Other passes release the wide prompt rows (Pass), so with demand-mapped
+  // scratch they take at most the resident rows.
   const std::size_t chunk =
-      prompt ? model_->PassRows(tokens.size()) : model_->MaxChunk();
+      prompt ? model_->PassRows(tokens.size())
+      : model_->arena_
+          ? std::min<std::size_t>(model_->MaxChunk(), Model::kResidentRows)
+          : model_->MaxChunk();
   for (std::size_t i = 0; i < tokens.size(); i += chunk) {
     const std::size_t n = std::min<std::size_t>(chunk, tokens.size() - i);
     const bool last = i + n == tokens.size();
@@ -1237,6 +1242,10 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
   if (prompt && n > std::min(m.max_chunk_, Model::kResidentRows) && m.arena_ &&
       !m.arena_->transient_mapped())
     return Fail(error, "hy4: a wide prompt pass without its rows mapped");
+  if (!prompt && n > Model::kResidentRows && m.arena_)
+    return Fail(error,
+                "hy4: a pass beyond the resident rows must be a prompt "
+                "pass");
   const bool wide_rows = prompt && n > Model::kResidentRows;
   struct WideRun {
     bool& flag;
