@@ -4,14 +4,19 @@
 // sharing the same token IDs. Tokenizer::Load rewrites them to `:opensource`
 // unless raw spellings are requested, leaves non-suffixed special tokens alone,
 // and refuses vocabularies that lack required framing/reasoning/tool tokens.
+// Tokenizer::LoadFromDirectory does the same from an EXL3 checkpoint's
+// tokenizer.json and reads BOS and EOS from its config.json.
 #include "runtime/tokenizer.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <gufo/ext/gguf_reader.hpp>
 #include <memory>
+#include <random>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -382,6 +387,109 @@ void CheckRejections() {
   }
 }
 
+/// A fresh, empty directory under the system temporary directory.
+class TempDir {
+public:
+  explicit TempDir(const std::string& name) {
+    std::random_device rd;
+    path_ = std::filesystem::temp_directory_path() /
+            ("hy4_tokenizer_test_" + name + "_" + std::to_string(rd()));
+    std::filesystem::create_directories(path_);
+  }
+  ~TempDir() {
+    std::error_code ec;
+    std::filesystem::remove_all(path_, ec);
+  }
+  TempDir(const TempDir&) = delete;
+  TempDir& operator=(const TempDir&) = delete;
+  [[nodiscard]] const std::filesystem::path& path() const { return path_; }
+
+private:
+  std::filesystem::path path_;
+};
+
+std::string JsonString(std::string_view s) {
+  std::string out = "\"";
+  for (const char c : s) {
+    if (c == '"' || c == '\\')
+      out.push_back('\\');
+    out.push_back(c);
+  }
+  out.push_back('"');
+  return out;
+}
+
+/// `v` as a checkpoint directory: byte tokens in model.vocab, the special
+/// tokens (types 3 and 4) in added_tokens, and `config` as config.json.
+std::unique_ptr<hy4::Tokenizer> LoadDirectory(const Vocab& v,
+                                              const std::string& config,
+                                              std::string* error) {
+  TempDir dir("dir");
+  std::string vocab;
+  std::string added;
+  for (std::size_t i = 0; i < v.tokens.size(); ++i) {
+    const std::string id = std::to_string(i);
+    if (v.types[i] == 3 || v.types[i] == 4) {
+      added += (added.empty() ? "" : ",") + std::string("{\"id\":") + id +
+               ",\"content\":" + JsonString(v.tokens[i]) + ",\"special\":true}";
+    } else {
+      vocab += (vocab.empty() ? "" : ",") + JsonString(v.tokens[i]) + ":" + id;
+    }
+  }
+  std::ofstream(dir.path() / "tokenizer.json")
+      << "{\"model\":{\"type\":\"BPE\",\"vocab\":{" << vocab
+      << "},\"merges\":[]},\"added_tokens\":[" << added << "]}";
+  std::ofstream(dir.path() / "config.json") << config;
+  return hy4::Tokenizer::LoadFromDirectory(dir.path(), error);
+}
+
+void CheckDirectory() {
+  const Vocab v = MakeVocab(":6124c78e");
+  const std::string start = std::to_string(v.start_id);
+  const std::string end = std::to_string(v.end_id);
+  std::string error;
+  // HF configs may list several EOS ids: the first is the end token.
+  {
+    const auto tok =
+        LoadDirectory(v,
+                      "{\"bos_token_id\":" + start + ",\"eos_token_id\":[" +
+                          end + "," + std::to_string(v.eot_id) + "]}",
+                      &error);
+    Expect(tok != nullptr, "directory: load failed: " + error);
+    if (tok) {
+      Expect(tok->bos() == v.start_id, "directory: BOS from config.json");
+      Expect(tok->eos() == v.end_id, "directory: first EOS of a list");
+      Expect(tok->Find(hy4::Hy4Tokens::kStart) == v.start_id &&
+                 tok->IsSpecial(v.start_id),
+             "directory: start token canonicalized");
+      Expect(tok->Find(hy4::Hy4Tokens::kCallsOpen) == v.calls_open_id,
+             "directory: tool_calls canonicalized");
+    }
+  }
+  // Ids under text_config, as multimodal configs nest them.
+  {
+    const auto tok = LoadDirectory(
+        v, "{\"text_config\":{\"eos_token_id\":" + end + "}}", &error);
+    Expect(tok && tok->eos() == v.end_id, "directory: EOS from text_config");
+  }
+  // Anything but a number or a list of numbers keeps the default.
+  {
+    const auto tok = LoadDirectory(
+        v, "{\"bos_token_id\":null,\"eos_token_id\":\"none\"}", &error);
+    Expect(tok && tok->eos() == 120025 && tok->bos() == 120000,
+           "directory: malformed ids keep the defaults");
+  }
+  // A canonical spelling already present would give two ids one spelling.
+  {
+    Vocab clash = v;
+    clash.tokens.emplace_back(hy4::Hy4Tokens::kStart);
+    clash.types.push_back(3);
+    error.clear();
+    Expect(LoadDirectory(clash, "{}", &error) == nullptr && !error.empty(),
+           "directory: rejects a colliding canonical token");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -390,6 +498,7 @@ int main() {
   CheckCanonicalizedSuffix("", "empty-suffix");
   CheckRawMode();
   CheckRejections();
+  CheckDirectory();
   if (g_failures != 0) {
     std::fprintf(stderr, "%d failures\n", g_failures);
     return 1;

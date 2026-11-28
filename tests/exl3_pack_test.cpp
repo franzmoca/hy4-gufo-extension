@@ -2,7 +2,7 @@
 // pack, EXL3 detection and config queries, the identity's inputs, and the
 // malformed headers Pack::Open must reject (truncation, offsets past the
 // file, offsets and shapes whose arithmetic wraps, duplicate tensors, no
-// config.json).
+// config.json), and a config whose Engram dimensions are incomplete.
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "exl3/pack.hpp"
+#include "runtime/hy4_config.hpp"
 
 namespace fs = std::filesystem;
 namespace fmt = gufo::models::hy4_flash::exl3;
@@ -261,12 +262,38 @@ void Malformed() {
   }
 }
 
+// Engram layers without the head count leave no Engram dimension: the config
+// is refused before the loader would divide by it.
+void IncompleteEngram() {
+  TempDir dir("engram");
+  WriteText(dir.path() / "config.json",
+            R"({"model_type":"hy_v4_flash","quantization_config":)"
+            R"({"quant_method":"exl3","bits":4.14},"text_config":)"
+            R"({"num_hidden_layers":2,"hidden_size":256,"vocab_size":512,)"
+            R"("layer_types":["sliding_attention","sliding_attention"],)"
+            R"("engram_layer_ids":[1],"engram_max_ngram_size":3,)"
+            R"("engram_n_embed_per_ngram":512}})");
+  WriteSafetensors(dir.path() / "model.safetensors",
+                   "{" + Entry("w", "F16", "[2]", 0, 4) + "}", 4);
+  std::string error;
+  const auto pack = fmt::Pack::Open(dir.path(), &error);
+  Expect(pack != nullptr, "Engram config pack opens: " + error);
+  if (!pack)
+    return;
+  gufo::models::hy4_flash::Config c;
+  error.clear();
+  Expect(!gufo::models::hy4_flash::ReadConfigFromExl3(*pack, &c, &error) &&
+             error.find("Engram dimensions") != std::string::npos,
+         "incomplete Engram dimensions rejected: " + error);
+}
+
 }  // namespace
 
 int main() {
   ValidPack();
   Detection();
   Malformed();
+  IncompleteEngram();
   if (failures != 0) {
     std::fprintf(stderr, "%d failures\n", failures);
     return 1;
