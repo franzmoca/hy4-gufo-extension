@@ -62,6 +62,28 @@ struct Format<12> {  // Q4_K
   }
 };
 template<>
+struct Format<13> {  // Q5_K
+  static constexpr int kBlockBytes = 176;
+  static constexpr int kTasks = 8;
+  using SplitRaw = RawQ45K;
+  static __device__ __forceinline__ SplitRaw LoadSplit(const uint8_t* b,
+                                                       int t) {
+    return LoadQ45K<true>(b, t);
+  }
+  static __device__ __forceinline__ void DecodeSplit(const SplitRaw& r, int t,
+                                                     float (&w)[32]) {
+    DecodeQ45K<true>(r, t, w);
+  }
+  static __device__ __forceinline__ void Decode(const uint8_t* b, int t,
+                                                float (&w)[32]) {
+    DecodeQ45K<true>(b, t, w);
+  }
+  static __device__ __forceinline__ float Dot(float acc, const float (&w)[32],
+                                              int t, const float* x) {
+    return DotQ45K(acc, w, t, x);
+  }
+};
+template<>
 struct Format<14> {  // Q6_K
   static constexpr int kBlockBytes = 210;
   static constexpr int kTasks = 8;
@@ -483,16 +505,18 @@ __global__ void expert_plan_kernel(const int32_t* __restrict__ ids,
  */
 constexpr int kSingleWaves = 4;
 
-template<int kType, bool kSwiGLU, int U>
+template<int kType, int kUpType, bool kSwiGLU, int U>
 __global__ void __launch_bounds__(kWave* kSingleWaves)
-    expert_single_kernel(const uint8_t* __restrict__ w,
+    expert_single_kernel(const uint8_t* __restrict__ w, uint64_t expert_bytes,
                          const uint8_t* __restrict__ w_up,
-                         uint64_t expert_bytes, float limit,
+                         uint64_t up_expert_bytes, float limit,
                          const float* __restrict__ x, uint32_t slots_per_x,
                          const int32_t* __restrict__ ids,
                          const float* __restrict__ route_w,
                          float* __restrict__ y, uint32_t m, uint32_t k) {
   using F = Format<kType>;
+  using FUp = Format<kUpType>;
+  static_assert(F::kTasks == FUp::kTasks, "matching task counts");
   constexpr uint32_t kRows = (kWave / F::kTasks) * kSingleWaves;
   const uint32_t slot = blockIdx.y;
   const int32_t expert = ids[slot];
@@ -504,23 +528,25 @@ __global__ void __launch_bounds__(kWave* kSingleWaves)
   if (row >= m)
     return;
   const uint32_t blocks_per_row = k / 256;
-  const uint64_t offset = (uint64_t)expert * expert_bytes +
-                          (uint64_t)row * blocks_per_row * F::kBlockBytes;
-  const uint8_t* base = w + offset;
-  const uint8_t* base_up = kSwiGLU ? w_up + offset : nullptr;
+  const uint8_t* base = w + (uint64_t)expert * expert_bytes +
+                        (uint64_t)row * blocks_per_row * F::kBlockBytes;
+  const uint8_t* base_up =
+      kSwiGLU ? w_up + (uint64_t)expert * up_expert_bytes +
+                    (uint64_t)row * blocks_per_row * FUp::kBlockBytes
+              : nullptr;
   const float* xr = x + (uint64_t)(slot / slots_per_x) * k;
   float acc = 0.0f;
   float acc_up = 0.0f;
   uint32_t blk = 0;
   for (; blk + U <= blocks_per_row; blk += U) {
     typename F::SplitRaw raw[U];
-    typename F::SplitRaw raw_up[kSwiGLU ? U : 1];
+    typename FUp::SplitRaw raw_up[kSwiGLU ? U : 1];
 #pragma unroll
     for (int u = 0; u < U; ++u) {
       raw[u] = F::LoadSplit(base + (uint64_t)(blk + u) * F::kBlockBytes, t);
       if constexpr (kSwiGLU)
         raw_up[u] =
-            F::LoadSplit(base_up + (uint64_t)(blk + u) * F::kBlockBytes, t);
+            FUp::LoadSplit(base_up + (uint64_t)(blk + u) * FUp::kBlockBytes, t);
     }
 #pragma unroll
     for (int u = 0; u < U; ++u) {
@@ -528,8 +554,8 @@ __global__ void __launch_bounds__(kWave* kSingleWaves)
       F::DecodeSplit(raw[u], t, wv);
       acc = F::Dot(acc, wv, t, xr + (blk + u) * 256);
       if constexpr (kSwiGLU) {
-        F::DecodeSplit(raw_up[u], t, wv);
-        acc_up = F::Dot(acc_up, wv, t, xr + (blk + u) * 256);
+        FUp::DecodeSplit(raw_up[u], t, wv);
+        acc_up = FUp::Dot(acc_up, wv, t, xr + (blk + u) * 256);
       }
     }
   }
@@ -539,9 +565,9 @@ __global__ void __launch_bounds__(kWave* kSingleWaves)
                    wv);
     acc = F::Dot(acc, wv, t, xr + blk * 256);
     if constexpr (kSwiGLU) {
-      F::DecodeSplit(F::LoadSplit(base_up + (uint64_t)blk * F::kBlockBytes, t),
-                     t, wv);
-      acc_up = F::Dot(acc_up, wv, t, xr + blk * 256);
+      FUp::DecodeSplit(
+          FUp::LoadSplit(base_up + (uint64_t)blk * FUp::kBlockBytes, t), t, wv);
+      acc_up = FUp::Dot(acc_up, wv, t, xr + blk * 256);
     }
   }
 #pragma unroll
@@ -570,16 +596,19 @@ __global__ void __launch_bounds__(kWave* kSingleWaves)
 /* Lane-major grouped expert GEMV (2..8 tokens): uniform 32-bit activation
  * offsets in SGPRs, 32 rows per workgroup (no LDS), weights decoded once per
  * expert group across its slots. */
-template<int kType, bool kSwiGLU, int kCols>
+template<int kType, int kUpType, bool kSwiGLU, int kCols>
 __global__ void __launch_bounds__(kWave* kWaves)
     expert_group_lane_kernel(const uint8_t* __restrict__ w,
+                             uint64_t expert_bytes,
                              const uint8_t* __restrict__ w_up,
-                             uint64_t expert_bytes, float limit,
+                             uint64_t up_expert_bytes, float limit,
                              const float* __restrict__ x, uint32_t slots_per_x,
                              const int32_t* __restrict__ plan,
                              const float* __restrict__ route_w,
                              float* __restrict__ y, uint32_t m, uint32_t k) {
   using F = Format<kType>;
+  using FUp = Format<kUpType>;
+  static_assert(F::kTasks == FUp::kTasks, "matching task counts");
   constexpr uint32_t kRows = (kWave / F::kTasks) * kWaves;
   if ((int32_t)blockIdx.y >= plan[0])
     return;
@@ -598,10 +627,12 @@ __global__ void __launch_bounds__(kWave* kWaves)
   for (int c = 0; c < kCols; ++c)
     x_off[c] = (uint32_t)((c < cols ? g[2 + c] : 0) / slots_per_x) * k;
   const uint32_t blocks_per_row = k / 256;
-  const uint64_t offset = (uint64_t)expert * expert_bytes +
-                          (uint64_t)row * blocks_per_row * F::kBlockBytes;
-  const uint8_t* base = w + offset;
-  const uint8_t* base_up = kSwiGLU ? w_up + offset : nullptr;
+  const uint8_t* base = w + (uint64_t)expert * expert_bytes +
+                        (uint64_t)row * blocks_per_row * F::kBlockBytes;
+  const uint8_t* base_up =
+      kSwiGLU ? w_up + (uint64_t)expert * up_expert_bytes +
+                    (uint64_t)row * blocks_per_row * FUp::kBlockBytes
+              : nullptr;
   float acc[kCols] = {};
   float acc_up[kCols] = {};
 #pragma unroll 2
@@ -617,13 +648,13 @@ __global__ void __launch_bounds__(kWave* kWaves)
       acc[c] = F::Dot(acc[c], wv, t, xb + x_off[c]);
     }
     if constexpr (kSwiGLU) {
-      F::DecodeSplit(F::LoadSplit(base_up + (uint64_t)blk * F::kBlockBytes, t),
-                     t, wv);
+      FUp::DecodeSplit(
+          FUp::LoadSplit(base_up + (uint64_t)blk * FUp::kBlockBytes, t), t, wv);
 #pragma unroll
       for (int c = 0; c < kCols; ++c) {
         if (c >= cols)
           break;
-        acc_up[c] = F::Dot(acc_up[c], wv, t, xb + x_off[c]);
+        acc_up[c] = FUp::Dot(acc_up[c], wv, t, xb + x_off[c]);
       }
     }
   }
@@ -664,17 +695,20 @@ __global__ void __launch_bounds__(kWave* kWaves)
  * through scalar loads while the vector unit loads only weights. The 8 task
  * waves reduce through LDS in xor-tree order (4, 2, 1), matching the lane
  * kernels bit for bit. */
-template<int kType, bool kSwiGLU, int kCols, bool kPrefetch>
+template<int kType, int kUpType, bool kSwiGLU, int kCols, bool kPrefetch>
 __global__ void __launch_bounds__(kWave* kWaves)
     expert_group_task_kernel(const uint8_t* __restrict__ w,
+                             uint64_t expert_bytes,
                              const uint8_t* __restrict__ w_up,
-                             uint64_t expert_bytes, float limit,
+                             uint64_t up_expert_bytes, float limit,
                              const float* __restrict__ x, uint32_t slots_per_x,
                              const int32_t* __restrict__ plan,
                              const float* __restrict__ route_w,
                              float* __restrict__ y, uint32_t m, uint32_t k) {
   using F = Format<kType>;
-  static_assert(F::kTasks == kWaves, "one wave per task");
+  using FUp = Format<kUpType>;
+  static_assert(F::kTasks == kWaves && FUp::kTasks == kWaves,
+                "one wave per task");
   constexpr uint32_t kRows = kWave;
   constexpr int kMats = kSwiGLU ? 2 : 1;
   constexpr int kRedCols = kCols < 4 ? kCols : 4;
@@ -693,24 +727,27 @@ __global__ void __launch_bounds__(kWave* kWaves)
   for (int c = 0; c < kCols; ++c)
     x_off[c] = (uint32_t)((c < cols ? g[2 + c] : 0) / slots_per_x) * k;
   const uint32_t blocks_per_row = k / 256;
-  const uint64_t offset = (uint64_t)expert * expert_bytes +
-                          (uint64_t)row * blocks_per_row * F::kBlockBytes;
-  const uint8_t* base = w + offset;
-  const uint8_t* base_up = kSwiGLU ? w_up + offset : nullptr;
+  const uint8_t* base = w + (uint64_t)expert * expert_bytes +
+                        (uint64_t)row * blocks_per_row * F::kBlockBytes;
+  const uint8_t* base_up =
+      kSwiGLU ? w_up + (uint64_t)expert * up_expert_bytes +
+                    (uint64_t)row * blocks_per_row * FUp::kBlockBytes
+              : nullptr;
   float acc[kCols] = {};
   float acc_up[kCols] = {};
   if constexpr (kPrefetch) {
     typename F::SplitRaw next = F::LoadSplit(base, t);
-    typename F::SplitRaw next_up{};
+    typename FUp::SplitRaw next_up{};
     if constexpr (kSwiGLU)
-      next_up = F::LoadSplit(base_up, t);
+      next_up = FUp::LoadSplit(base_up, t);
     for (uint32_t blk = 0; blk < blocks_per_row; ++blk) {
-      const typename F::SplitRaw raw = next, raw_up = next_up;
+      const typename F::SplitRaw raw = next;
+      const typename FUp::SplitRaw raw_up = next_up;
       if (blk + 1 < blocks_per_row) {
         next = F::LoadSplit(base + (uint64_t)(blk + 1) * F::kBlockBytes, t);
         if constexpr (kSwiGLU)
-          next_up =
-              F::LoadSplit(base_up + (uint64_t)(blk + 1) * F::kBlockBytes, t);
+          next_up = FUp::LoadSplit(
+              base_up + (uint64_t)(blk + 1) * FUp::kBlockBytes, t);
       }
       const float* xb = x + blk * 256;
       float wv[32];
@@ -721,11 +758,11 @@ __global__ void __launch_bounds__(kWave* kWaves)
         acc[c] = F::Dot(acc[c], wv, t, xb + x_off[c]);
       }
       if constexpr (kSwiGLU) {
-        F::DecodeSplit(raw_up, t, wv);
+        FUp::DecodeSplit(raw_up, t, wv);
         for (int c = 0; c < kCols; ++c) {
           if (c >= cols)
             break;
-          acc_up[c] = F::Dot(acc_up[c], wv, t, xb + x_off[c]);
+          acc_up[c] = FUp::Dot(acc_up[c], wv, t, xb + x_off[c]);
         }
       }
     }
@@ -741,12 +778,13 @@ __global__ void __launch_bounds__(kWave* kWaves)
         acc[c] = F::Dot(acc[c], wv, t, xb + x_off[c]);
       }
       if constexpr (kSwiGLU) {
-        F::DecodeSplit(
-            F::LoadSplit(base_up + (uint64_t)blk * F::kBlockBytes, t), t, wv);
+        FUp::DecodeSplit(
+            FUp::LoadSplit(base_up + (uint64_t)blk * FUp::kBlockBytes, t), t,
+            wv);
         for (int c = 0; c < kCols; ++c) {
           if (c >= cols)
             break;
-          acc_up[c] = F::Dot(acc_up[c], wv, t, xb + x_off[c]);
+          acc_up[c] = FUp::Dot(acc_up[c], wv, t, xb + x_off[c]);
         }
       }
     }
@@ -800,34 +838,35 @@ __global__ void __launch_bounds__(kWave* kWaves)
   }
 }
 
-template<int kType, int kCols>
-void launch_experts_lane(const void* w, const void* w_up, uint64_t expert_bytes,
-                         float limit, const float* x, uint32_t slots_per_x,
-                         const int32_t* plan, const float* route_w, float* y,
-                         uint32_t m, uint32_t k, uint32_t n_slots,
-                         hipStream_t stream) {
+template<int kType, int kUpType, int kCols>
+void launch_experts_lane(const void* w, uint64_t expert_bytes, const void* w_up,
+                         uint64_t up_expert_bytes, float limit, const float* x,
+                         uint32_t slots_per_x, const int32_t* plan,
+                         const float* route_w, float* y, uint32_t m, uint32_t k,
+                         uint32_t n_slots, hipStream_t stream) {
   constexpr uint32_t kRows = (kWave / Format<kType>::kTasks) * kWaves;
   const dim3 grid((m + kRows - 1) / kRows, n_slots);
   const auto* wg = static_cast<const uint8_t*>(w);
   const auto* wu = static_cast<const uint8_t*>(w_up);
   if (w_up)
-    expert_group_lane_kernel<kType, true, kCols>
-        <<<grid, kWave * kWaves, 0, stream>>>(wg, wu, expert_bytes, limit, x,
-                                              slots_per_x, plan, route_w, y, m,
-                                              k);
+    expert_group_lane_kernel<kType, kUpType, true, kCols>
+        <<<grid, kWave * kWaves, 0, stream>>>(
+            wg, expert_bytes, wu, up_expert_bytes, limit, x, slots_per_x, plan,
+            route_w, y, m, k);
   else
-    expert_group_lane_kernel<kType, false, kCols>
-        <<<grid, kWave * kWaves, 0, stream>>>(wg, nullptr, expert_bytes, 0.0f,
-                                              x, slots_per_x, plan, nullptr, y,
-                                              m, k);
+    expert_group_lane_kernel<kType, kUpType, false, kCols>
+        <<<grid, kWave * kWaves, 0, stream>>>(wg, expert_bytes, nullptr, 0,
+                                              0.0f, x, slots_per_x, plan,
+                                              nullptr, y, m, k);
 }
 
-template<int kType>
-void dispatch_experts(const void* w, const void* w_up, uint64_t expert_bytes,
-                      float limit, const float* x, uint32_t slots_per_x,
-                      const int32_t* ids, const int32_t* plan,
-                      const float* route_w, float* y, uint32_t m, uint32_t k,
-                      uint32_t n_slots, uint32_t max_cols, hipStream_t stream) {
+template<int kType, int kUpType>
+void dispatch_experts(const void* w, uint64_t expert_bytes, const void* w_up,
+                      uint64_t up_expert_bytes, float limit, const float* x,
+                      uint32_t slots_per_x, const int32_t* ids,
+                      const int32_t* plan, const float* route_w, float* y,
+                      uint32_t m, uint32_t k, uint32_t n_slots,
+                      uint32_t max_cols, hipStream_t stream) {
   constexpr uint32_t kRows = (kWave / Format<kType>::kTasks) * kWaves;
   const dim3 grid((m + kRows - 1) / kRows, n_slots);
   const auto* wg = static_cast<const uint8_t*>(w);
@@ -836,43 +875,47 @@ void dispatch_experts(const void* w, const void* w_up, uint64_t expert_bytes,
     constexpr uint32_t kSingleRows =
         (kWave / Format<kType>::kTasks) * kSingleWaves;
     const dim3 single_grid((m + kSingleRows - 1) / kSingleRows, n_slots);
-    constexpr int kUnroll = kType == 8 ? 1 : 3;
+    constexpr int kUnroll = (kType == 8 || kUpType == 8) ? 1 : 3;
     if (w_up)
-      expert_single_kernel<kType, true, kUnroll>
+      expert_single_kernel<kType, kUpType, true, kUnroll>
           <<<single_grid, kWave * kSingleWaves, 0, stream>>>(
-              wg, wu, expert_bytes, limit, x, slots_per_x, ids, route_w, y, m,
-              k);
+              wg, expert_bytes, wu, up_expert_bytes, limit, x, slots_per_x, ids,
+              route_w, y, m, k);
     else
-      expert_single_kernel<kType, false, kUnroll>
+      expert_single_kernel<kType, kUpType, false, kUnroll>
           <<<single_grid, kWave * kSingleWaves, 0, stream>>>(
-              wg, nullptr, expert_bytes, 0.0f, x, slots_per_x, ids, nullptr, y,
-              m, k);
+              wg, expert_bytes, nullptr, 0, 0.0f, x, slots_per_x, ids, nullptr,
+              y, m, k);
     return;
   }
   if (max_cols == 2)
-    launch_experts_lane<kType, 2>(w, w_up, expert_bytes, limit, x, slots_per_x,
-                                  plan, route_w, y, m, k, n_slots, stream);
+    launch_experts_lane<kType, kUpType, 2>(
+        w, expert_bytes, w_up, up_expert_bytes, limit, x, slots_per_x, plan,
+        route_w, y, m, k, n_slots, stream);
   else if (max_cols <= 4)
-    launch_experts_lane<kType, 4>(w, w_up, expert_bytes, limit, x, slots_per_x,
-                                  plan, route_w, y, m, k, n_slots, stream);
+    launch_experts_lane<kType, kUpType, 4>(
+        w, expert_bytes, w_up, up_expert_bytes, limit, x, slots_per_x, plan,
+        route_w, y, m, k, n_slots, stream);
   else if (max_cols <= 6)
-    launch_experts_lane<kType, 6>(w, w_up, expert_bytes, limit, x, slots_per_x,
-                                  plan, route_w, y, m, k, n_slots, stream);
+    launch_experts_lane<kType, kUpType, 6>(
+        w, expert_bytes, w_up, up_expert_bytes, limit, x, slots_per_x, plan,
+        route_w, y, m, k, n_slots, stream);
   else if (max_cols <= 8)
-    launch_experts_lane<kType, 8>(w, w_up, expert_bytes, limit, x, slots_per_x,
-                                  plan, route_w, y, m, k, n_slots, stream);
+    launch_experts_lane<kType, kUpType, 8>(
+        w, expert_bytes, w_up, up_expert_bytes, limit, x, slots_per_x, plan,
+        route_w, y, m, k, n_slots, stream);
   else {
-    constexpr bool kPrefetch = kType == 14;
+    constexpr bool kPrefetch = kType == 14 || kUpType == 14;
     if (w_up)
-      expert_group_task_kernel<kType, true, kPlanCols, kPrefetch>
-          <<<grid, kWave * kWaves, 0, stream>>>(wg, wu, expert_bytes, limit, x,
-                                                slots_per_x, plan, route_w, y,
-                                                m, k);
+      expert_group_task_kernel<kType, kUpType, true, kPlanCols, kPrefetch>
+          <<<grid, kWave * kWaves, 0, stream>>>(
+              wg, expert_bytes, wu, up_expert_bytes, limit, x, slots_per_x,
+              plan, route_w, y, m, k);
     else
-      expert_group_task_kernel<kType, false, kPlanCols, kPrefetch>
-          <<<grid, kWave * kWaves, 0, stream>>>(wg, nullptr, expert_bytes, 0.0f,
-                                                x, slots_per_x, plan, nullptr,
-                                                y, m, k);
+      expert_group_task_kernel<kType, kUpType, false, kPlanCols, kPrefetch>
+          <<<grid, kWave * kWaves, 0, stream>>>(wg, expert_bytes, nullptr, 0,
+                                                0.0f, x, slots_per_x, plan,
+                                                nullptr, y, m, k);
   }
 }
 
@@ -1038,6 +1081,9 @@ int run(int type, const void* w, const void* w_up, float limit, const float* x,
     case HY4_TYPE_Q4_K:
       return dispatch<12>(w, w_up, limit, x, y, m, k, m, slices, second, tokens,
                           split, stream);
+    case HY4_TYPE_Q5_K:
+      return dispatch<13>(w, w_up, limit, x, y, m, k, m, slices, second, tokens,
+                          split, stream);
     case HY4_TYPE_Q6_K:
       return dispatch<14>(w, w_up, limit, x, y, m, k, m, slices, second, tokens,
                           split, stream);
@@ -1090,33 +1136,61 @@ extern "C" int hy4_expert_plan(const int32_t* ids, uint32_t n_slots,
   return 1;
 }
 
-extern "C" int hy4_gemv_experts(int type, const void* w, const void* w_up,
-                                uint64_t expert_bytes, const float* x,
-                                uint32_t slots_per_x, const int32_t* ids,
-                                const int32_t* plan, const float* route_w,
-                                float limit, float* y, uint32_t m, uint32_t k,
-                                uint32_t n_slots, uint32_t max_cols,
-                                hipStream_t stream) {
+extern "C" int hy4_gemv_experts_mixed(
+    int type, const void* w, uint64_t expert_bytes, int up_type,
+    const void* w_up, uint64_t up_expert_bytes, const float* x,
+    uint32_t slots_per_x, const int32_t* ids, const int32_t* plan,
+    const float* route_w, float limit, float* y, uint32_t m, uint32_t k,
+    uint32_t n_slots, uint32_t max_cols, hipStream_t stream) {
   if (k % 256 != 0 || m == 0 || n_slots == 0 || slots_per_x == 0 ||
       max_cols == 0 || max_cols > HY4_GEMV_MAX_TOKENS ||
       (max_cols == 1 && !ids) ||
       (max_cols > 1 && (!plan || n_slots > kPlanSlots)))
     return 1;
-  switch (type) {
-    case HY4_TYPE_Q8_0:
-      dispatch_experts<8>(w, w_up, expert_bytes, limit, x, slots_per_x, ids,
-                          plan, route_w, y, m, k, n_slots, max_cols, stream);
-      break;
-    case HY4_TYPE_Q4_K:
-      dispatch_experts<12>(w, w_up, expert_bytes, limit, x, slots_per_x, ids,
-                           plan, route_w, y, m, k, n_slots, max_cols, stream);
-      break;
-    case HY4_TYPE_Q6_K:
-      dispatch_experts<14>(w, w_up, expert_bytes, limit, x, slots_per_x, ids,
-                           plan, route_w, y, m, k, n_slots, max_cols, stream);
-      break;
-    default:
-      return 1;
+  const int eff_up = w_up ? up_type : type;
+  if (type == eff_up) {
+    switch (type) {
+      case HY4_TYPE_Q8_0:
+        dispatch_experts<8, 8>(w, expert_bytes, w_up, up_expert_bytes, limit, x,
+                               slots_per_x, ids, plan, route_w, y, m, k,
+                               n_slots, max_cols, stream);
+        break;
+      case HY4_TYPE_Q4_K:
+        dispatch_experts<12, 12>(w, expert_bytes, w_up, up_expert_bytes, limit,
+                                 x, slots_per_x, ids, plan, route_w, y, m, k,
+                                 n_slots, max_cols, stream);
+        break;
+      case HY4_TYPE_Q5_K:
+        dispatch_experts<13, 13>(w, expert_bytes, w_up, up_expert_bytes, limit,
+                                 x, slots_per_x, ids, plan, route_w, y, m, k,
+                                 n_slots, max_cols, stream);
+        break;
+      case HY4_TYPE_Q6_K:
+        dispatch_experts<14, 14>(w, expert_bytes, w_up, up_expert_bytes, limit,
+                                 x, slots_per_x, ids, plan, route_w, y, m, k,
+                                 n_slots, max_cols, stream);
+        break;
+      default:
+        return 1;
+    }
+  } else if (type == HY4_TYPE_Q4_K && eff_up == HY4_TYPE_Q6_K) {
+    dispatch_experts<12, 14>(w, expert_bytes, w_up, up_expert_bytes, limit, x,
+                             slots_per_x, ids, plan, route_w, y, m, k, n_slots,
+                             max_cols, stream);
+  } else if (type == HY4_TYPE_Q4_K && eff_up == HY4_TYPE_Q5_K) {
+    dispatch_experts<12, 13>(w, expert_bytes, w_up, up_expert_bytes, limit, x,
+                             slots_per_x, ids, plan, route_w, y, m, k, n_slots,
+                             max_cols, stream);
+  } else if (type == HY4_TYPE_Q5_K && eff_up == HY4_TYPE_Q6_K) {
+    dispatch_experts<13, 14>(w, expert_bytes, w_up, up_expert_bytes, limit, x,
+                             slots_per_x, ids, plan, route_w, y, m, k, n_slots,
+                             max_cols, stream);
+  } else if (type == HY4_TYPE_Q6_K && eff_up == HY4_TYPE_Q4_K) {
+    dispatch_experts<14, 12>(w, expert_bytes, w_up, up_expert_bytes, limit, x,
+                             slots_per_x, ids, plan, route_w, y, m, k, n_slots,
+                             max_cols, stream);
+  } else {
+    return 1;
   }
   const hipError_t err = hipGetLastError();
   if (err == hipSuccess)
@@ -1124,6 +1198,18 @@ extern "C" int hy4_gemv_experts(int type, const void* w, const void* w_up,
   fprintf(stderr, "hy4: expert gemv launch failed: %s\n",
           hipGetErrorString(err));
   return 1;
+}
+
+extern "C" int hy4_gemv_experts(int type, const void* w, const void* w_up,
+                                uint64_t expert_bytes, const float* x,
+                                uint32_t slots_per_x, const int32_t* ids,
+                                const int32_t* plan, const float* route_w,
+                                float limit, float* y, uint32_t m, uint32_t k,
+                                uint32_t n_slots, uint32_t max_cols,
+                                hipStream_t stream) {
+  return hy4_gemv_experts_mixed(type, w, expert_bytes, type, w_up, expert_bytes,
+                                x, slots_per_x, ids, plan, route_w, limit, y, m,
+                                k, n_slots, max_cols, stream);
 }
 
 extern "C" int hy4_gemv_pair(int type, const void* w1, float* y1, uint32_t m1,

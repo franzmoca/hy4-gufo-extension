@@ -18,8 +18,10 @@ extern "C" {
 enum {
   HY4_TYPE_F32 = 0,
   HY4_TYPE_F16 = 1,
+  HY4_TYPE_Q5_0 = 6,
   HY4_TYPE_Q8_0 = 8,
   HY4_TYPE_Q4_K = 12,
+  HY4_TYPE_Q5_K = 13,
   HY4_TYPE_Q6_K = 14,
   HY4_TYPE_BF16 = 30,
   HY4_TYPE_F8_E4M3 = 43,
@@ -155,6 +157,16 @@ int hy4_gemv_experts(int type, const void* w, const void* w_up,
                      const int32_t* plan, const float* route_w, float limit,
                      float* y, uint32_t m, uint32_t k, uint32_t n_slots,
                      uint32_t max_cols, hipStream_t stream);
+/* Same as hy4_gemv_experts with distinct gate/up quant types and expert
+ * strides (e.g. Q4_K gate fused with Q6_K up). */
+int hy4_gemv_experts_mixed(int type, const void* w, uint64_t expert_bytes,
+                           int up_type, const void* w_up,
+                           uint64_t up_expert_bytes, const float* x,
+                           uint32_t slots_per_x, const int32_t* ids,
+                           const int32_t* plan, const float* route_w,
+                           float limit, float* y, uint32_t m, uint32_t k,
+                           uint32_t n_slots, uint32_t max_cols,
+                           hipStream_t stream);
 
 /* Two matrices of one type and width k over the same x in one launch:
  * y1 = W1 x (m1 rows), y2 = W2 x (m2 rows), each as hy4_gemv computes it. */
@@ -177,6 +189,14 @@ int hy4_gemv_q8_0_grouped(const void* w, const float* x, float* y, uint32_t m, u
 /* Two Q8_0 [m][k] projections of the same x [n][k] stored side-by-side into
  * y [n][2 * m]: y[t, 0:m] = w1 x[t], y[t, m:2*m] = w2 x[t]. */
 int hy4_gemv_q8_0_pair_strided(const void* w1, const void* w2, const float* x,
+                               float* y, uint32_t m, uint32_t k, uint32_t n,
+                               hipStream_t stream);
+/* Q5_0 equivalents of hy4_gemv_q8_0_grouped and hy4_gemv_q8_0_pair_strided. */
+int hy4_gemv_q5_0_grouped(const void* w, const float* x, float* y, uint32_t m,
+                          uint32_t k, uint32_t groups, uint32_t n,
+                          uint64_t x_tok, uint64_t x_grp, uint64_t y_tok,
+                          uint64_t y_grp, hipStream_t stream);
+int hy4_gemv_q5_0_pair_strided(const void* w1, const void* w2, const float* x,
                                float* y, uint32_t m, uint32_t k, uint32_t n,
                                hipStream_t stream);
 
@@ -345,6 +365,13 @@ int hy4_add_rms_norm(const float* a, const float* b, const float* weight,
  * valid[t, c], rows given as FP8 E4M3 bytes [n][cols][d]. */
 int hy4_engram_rows(const uint8_t* rows, const float* valid, const float* norm_w, float* out, uint32_t n,
                     uint32_t cols, uint32_t d, float eps, hipStream_t stream);
+
+/* Same as hy4_engram_rows for Q5_0-quantized rows (d a multiple of 32,
+ * row_bytes = (d / 32) * 22). */
+int hy4_engram_rows_q5_0(const uint8_t* rows, const float* valid,
+                         const float* norm_w, float* out, uint32_t n,
+                         uint32_t cols, uint32_t d, float eps,
+                         hipStream_t stream);
 
 /// Same as hy4_engram_rows for pre-decoded FP32 rows (EXL3 n-gram tables).
 int hy4_engram_rows_f32(const float* rows, const float* valid,
@@ -529,6 +556,15 @@ int hy4_f16_routed(int type, const void* w, const void* w_up,
                    const int32_t* tiles, uint32_t n_tiles, const float* route_w,
                    float limit, void* y, uint32_t m, uint32_t k,
                    hipStream_t stream);
+/* Same as hy4_f16_routed with distinct gate/up quant types and expert
+ * strides (e.g. Q4_K gate fused with Q6_K up). */
+int hy4_f16_routed_mixed(int type, const void* w, uint64_t expert_bytes,
+                         int up_type, const void* w_up,
+                         uint64_t up_expert_bytes, const void* x,
+                         uint32_t x_div, const int32_t* rows,
+                         const int32_t* bounds, const int32_t* tiles,
+                         uint32_t n_tiles, const float* route_w, float limit,
+                         void* y, uint32_t m, uint32_t k, hipStream_t stream);
 /* Host side: rows[slots], bounds[n_experts + 1] and tiles (at most
  * slots / 128 + n_experts entries) from the slot experts ids[slots]; ids
  * outside 0 .. n_experts - 1 are skipped. Returns the tile count. */
