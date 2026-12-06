@@ -71,6 +71,7 @@ bool HostAlloc(T** p, std::size_t count, std::vector<void*>* owned) {
 std::uint64_t ExpertBytes(const Tensor& w) {
   const std::uint64_t block = w.type == HY4_TYPE_Q8_0   ? 34
                               : w.type == HY4_TYPE_Q4_K ? 144
+                              : w.type == HY4_TYPE_Q5_K ? 176
                                                         : 210;
   const std::uint64_t values = w.type == HY4_TYPE_Q8_0 ? 32 : 256;
   return w.dims[0] * w.dims[1] / values * block;
@@ -114,8 +115,16 @@ bool MatVec(const Tensor& w, const float* x, float* y, std::uint32_t m,
       else
         HY4_CHECK(hy4_gemv_float(w.type, w.data, x, y, m, k, n, stream));
       return true;
+    case HY4_TYPE_Q5_0:
+      if (k % 32 == 0) {
+        HY4_CHECK(hy4_gemv_q5_0_grouped(w.data, x, y, m, k, 1, n, k, 0, m, 0,
+                                        stream));
+        return true;
+      }
+      break;
     case HY4_TYPE_Q8_0:
     case HY4_TYPE_Q4_K:
+    case HY4_TYPE_Q5_K:
     case HY4_TYPE_Q6_K:
       if (k % 256 == 0) {
         if (batched && m % 16 == 0) {
@@ -189,7 +198,7 @@ bool DenseF16(const Tensor& w, const void* x, void* y, std::uint32_t m,
     return true;
   }
   const bool quantized = w.type == HY4_TYPE_Q8_0 || w.type == HY4_TYPE_Q4_K ||
-                         w.type == HY4_TYPE_Q6_K;
+                         w.type == HY4_TYPE_Q5_K || w.type == HY4_TYPE_Q6_K;
   if (!quantized || k % 256 != 0 || m % 16 != 0 || w.dims.size() < 2 ||
       w.dims[0] != k || w.dims[1] != m)
     return Fail(error, "hy4: no FP16 kernel for a " + std::to_string(m) + "x" +
@@ -204,7 +213,7 @@ bool MatVecPair(const Tensor& w1, float* y1, std::uint32_t m1, const Tensor& w2,
                 std::uint32_t n, const Exec& ex, std::string* error,
                 const std::uint16_t* xh) {
   const bool quantized = w1.type == HY4_TYPE_Q8_0 || w1.type == HY4_TYPE_Q4_K ||
-                         w1.type == HY4_TYPE_Q6_K;
+                         w1.type == HY4_TYPE_Q5_K || w1.type == HY4_TYPE_Q6_K;
   if ((n > Model::kVecMax || ex.prompt) && quantized && w2.type == w1.type &&
       k % 256 == 0 && m1 % 16 == 0 && m2 % 16 == 0 && w1.dims.size() >= 2 &&
       w1.dims[0] == k && w1.dims[1] == m1 && w2.dims.size() >= 2 &&
@@ -245,7 +254,7 @@ bool DecodeGemv(const Tensor& w, std::uint32_t m, std::uint32_t k,
                 std::uint32_t n, const Exec& ex) {
   return n <= Model::kVecMax && !ex.prompt && k % 256 == 0 &&
          (w.type == HY4_TYPE_Q8_0 || w.type == HY4_TYPE_Q4_K ||
-          w.type == HY4_TYPE_Q6_K) &&
+          w.type == HY4_TYPE_Q5_K || w.type == HY4_TYPE_Q6_K) &&
          w.dims.size() >= 2 && w.dims[0] == k && w.dims[1] == m;
 }
 
@@ -349,7 +358,7 @@ bool Model::AllocScratchRows(Scratch& s, std::uint32_t n,
           ? (1U +
              c.engram_dim * static_cast<std::uint32_t>(engram_exl3_k_) / 16U) *
                 2U
-          : c.engram_dim;
+          : (engram_row_bytes_ ? engram_row_bytes_ : c.engram_dim);
   const bool ok =
       Dev(&s.tokens, [&](std::size_t n) { return n; }) &&
       Dev(&s.pos, [&](std::size_t n) { return n; }) &&
@@ -376,7 +385,7 @@ bool Model::AllocScratchRows(Scratch& s, std::uint32_t n,
       (engram_exl3_k_ > 0 || Dev(&s.engram_rows,
                                  [&](std::size_t n) {
                                    return std::size_t{modules} * n * cols *
-                                          c.engram_dim;
+                                          engram_row_bytes;
                                  })) &&
       (engram_exl3_k_ == 0 || Dev(&s.engram_f32_rows,
                                   [&](std::size_t n) {
@@ -1336,7 +1345,7 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
             ? (1U + c.engram_dim *
                         static_cast<std::uint32_t>(m.engram_exl3_k_) / 16U) *
                   2U
-            : c.engram_dim;
+            : (m.engram_row_bytes_ ? m.engram_row_bytes_ : c.engram_dim);
     gathers.push_back(m.Engram().Start(
         std::span(engram_ids).subspan(at, std::size_t{n} * cols),
         s.engram_host + at * engram_row_bytes, !prompt));
@@ -1377,10 +1386,11 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
                           std::size_t{n} * cols * c.engram_dim * sizeof(float),
                           hipMemcpyHostToDevice, st);
     } else {
-      rc = hipMemcpyAsync(s.engram_rows + rows * c.engram_dim,
-                          s.engram_host + rows * c.engram_dim,
-                          std::size_t{n} * cols * c.engram_dim,
-                          hipMemcpyHostToDevice, st);
+      const std::uint32_t row_bytes =
+          m.engram_row_bytes_ ? m.engram_row_bytes_ : c.engram_dim;
+      rc = hipMemcpyAsync(
+          s.engram_rows + rows * row_bytes, s.engram_host + rows * row_bytes,
+          std::size_t{n} * cols * row_bytes, hipMemcpyHostToDevice, st);
     }
     if (rc == hipSuccess)
       rc = hipMemcpyAsync(s.engram_valid + rows, s.engram_valid_host + rows,
@@ -1436,7 +1446,8 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
   // m % 16 == 0).
   auto reads_f32 = [&](const Tensor& t) {
     const bool quantized = t.type == HY4_TYPE_Q8_0 || t.type == HY4_TYPE_Q4_K ||
-                           t.type == HY4_TYPE_Q6_K || t.type == kTypeExl3;
+                           t.type == HY4_TYPE_Q5_K || t.type == HY4_TYPE_Q6_K ||
+                           t.type == kTypeExl3;
     return !quantized || t.dims.size() < 2 || c.n_embd % 256 != 0 ||
            t.dims[1] % 16 != 0;
   };
@@ -1464,6 +1475,13 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
                                 s.engram_valid + std::size_t(e) * n * cols,
                                 l.engram_lookup_norm.f32(), s.engram_normed, n,
                                 cols, c.engram_dim, kEngramEps, st));
+      } else if (m.engram_type_ == HY4_TYPE_Q5_0) {
+        const std::size_t row_stride = std::size_t(cols) * m.engram_row_bytes_;
+        HY4_CHECK(hy4_engram_rows_q5_0(
+            s.engram_rows + std::size_t(e) * n * row_stride,
+            s.engram_valid + std::size_t(e) * n * cols,
+            l.engram_lookup_norm.f32(), s.engram_normed, n, cols, c.engram_dim,
+            kEngramEps, st));
       } else {
         HY4_CHECK(hy4_engram_rows(s.engram_rows + std::size_t(e) * n * width,
                                   s.engram_valid + std::size_t(e) * n * cols,
@@ -1762,8 +1780,9 @@ bool Session::Attention(std::span<const Rows> parts, std::uint32_t il,
                 error, cur_half))
       return false;
     if (l.wo.type != HY4_TYPE_Q8_0 && l.wo.type != HY4_TYPE_Q4_K &&
-        l.wo.type != HY4_TYPE_Q6_K && l.wo.type != kTypeExl3)
-      return Fail(error, "hy4: wo must be Q8_0, Q4_K, Q6_K or EXL3");
+        l.wo.type != HY4_TYPE_Q5_K && l.wo.type != HY4_TYPE_Q6_K &&
+        l.wo.type != kTypeExl3)
+      return Fail(error, "hy4: wo must be Q8_0, Q4_K, Q5_K, Q6_K or EXL3");
     auto* attv_half = reinterpret_cast<std::uint16_t*>(s.attv);
     HY4_CHECK(hy4_f16_dense_gated(
         l.wv_b.type, l.wv_b.data, att_half, attv_half, c.head_v, n, c.kv_lora,
@@ -1877,6 +1896,10 @@ bool Session::IndexerProject(std::span<const Rows> parts, std::uint32_t il,
       d % 32 == 0) {
     HY4_CHECK(hy4_gemv_q8_0_pair_strided(l.idx_value.data, l.idx_gate.data,
                                          s.ik, s.ivg, d, d, n, st));
+  } else if (l.idx_value.type == HY4_TYPE_Q5_0 &&
+             l.idx_gate.type == HY4_TYPE_Q5_0 && d % 32 == 0) {
+    HY4_CHECK(hy4_gemv_q5_0_pair_strided(l.idx_value.data, l.idx_gate.data,
+                                         s.ik, s.ivg, d, d, n, st));
   } else {
     if (!MatVec(l.idx_value, s.ik, s.ffn_a, d, d, n, ex, error))
       return false;
@@ -1971,7 +1994,8 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
   const std::uint16_t* cur_half = batched ? s.cur_half : nullptr;
   const auto f16_quant = [](const Tensor& w, std::uint32_t m, std::uint32_t k) {
     return (w.type == HY4_TYPE_Q8_0 || w.type == HY4_TYPE_Q4_K ||
-            w.type == HY4_TYPE_Q6_K || w.type == kTypeExl3) &&
+            w.type == HY4_TYPE_Q5_K || w.type == HY4_TYPE_Q6_K ||
+            w.type == kTypeExl3) &&
            k % 256 == 0 && m % 16 == 0 && w.dims.size() >= 2 &&
            w.dims[0] == k && w.dims[1] == m;
   };
@@ -2091,8 +2115,6 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
     if (!DenseF16(l.routed_down, cur_half, latent, c.n_latent, c.n_embd, n,
                   HY4_F16_X_HALF | HY4_F16_OUT_HALF, ex, error))
       return false;
-    if (l.gate_exps.type != l.up_exps.type)
-      return Fail(error, "hy4: gate and up experts differ in type");
     const std::uint32_t slots = n * used;
     std::int32_t* d_rows = s.route_plan;
     std::int32_t* d_bounds = d_rows + slots;
@@ -2101,11 +2123,12 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
     HY4_CHECK(hy4_f16_routed_plan_gpu(s.ids, slots, c.n_expert, d_rows,
                                       d_bounds, d_tiles, max_tiles, st));
     auto* mid = reinterpret_cast<std::uint16_t*>(s.ffn_c);
-    if (l.gate_exps.type == kTypeExl3) {
-      if (!ex.exl3_scratch || l.down_exps.type != kTypeExl3)
+    if (l.gate_exps.type == kTypeExl3 || l.up_exps.type == kTypeExl3) {
+      if (!ex.exl3_scratch || l.gate_exps.type != kTypeExl3 ||
+          l.up_exps.type != kTypeExl3 || l.down_exps.type != kTypeExl3)
         return Fail(
             error,
-            "hy4: EXL3 routed prefill requires EXL3 down_exps and scratch");
+            "hy4: EXL3 routed prefill requires EXL3 gate/up/down and scratch");
       exl3::rocm::Exl3GemmRoute gate_route{d_tiles, max_tiles, d_bounds,
                                            d_rows,  d_rows,    used};
       exl3::rocm::Exl3GemmOut gate_out{};
@@ -2137,10 +2160,11 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
         return Fail(error, "hy4: EXL3 routed down GEMM failed");
     } else {
       // Gate and up with SwiGLU into FP16 rows (in ffn_c), then down.
-      HY4_CHECK(hy4_f16_routed(
-          l.gate_exps.type, l.gate_exps.data, l.up_exps.data,
-          ExpertBytes(l.gate_exps), latent, used, d_rows, d_bounds, d_tiles,
-          max_tiles, s.route_w, c.swiglu_clamp[il], mid, f, c.n_latent, st));
+      HY4_CHECK(hy4_f16_routed_mixed(
+          l.gate_exps.type, l.gate_exps.data, ExpertBytes(l.gate_exps),
+          l.up_exps.type, l.up_exps.data, ExpertBytes(l.up_exps), latent, used,
+          d_rows, d_bounds, d_tiles, max_tiles, s.route_w, c.swiglu_clamp[il],
+          mid, f, c.n_latent, st));
       HY4_CHECK(hy4_f16_routed(l.down_exps.type, l.down_exps.data, nullptr,
                                ExpertBytes(l.down_exps), mid, 1, d_rows,
                                d_bounds, d_tiles, max_tiles, nullptr, 0.0f,
@@ -2198,18 +2222,19 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
   // bits of one-token decoding.
   const auto fp32_type = [](int type) {
     return type == HY4_TYPE_Q8_0 || type == HY4_TYPE_Q4_K ||
-           type == HY4_TYPE_Q6_K;
+           type == HY4_TYPE_Q5_K || type == HY4_TYPE_Q6_K;
   };
-  if (l.gate_exps.type == l.up_exps.type && fp32_type(l.gate_exps.type) &&
+  if (fp32_type(l.gate_exps.type) && fp32_type(l.up_exps.type) &&
       fp32_type(l.down_exps.type) && c.n_latent % 256 == 0 && f % 256 == 0) {
     const std::uint32_t slots = n * used;
     if (n > 1)
       HY4_CHECK(hy4_expert_plan(s.ids, slots, s.route_plan, st));
     const std::int32_t* plan = n > 1 ? s.route_plan : nullptr;
-    HY4_CHECK(hy4_gemv_experts(
-        l.gate_exps.type, l.gate_exps.data, l.up_exps.data,
-        ExpertBytes(l.gate_exps), s.latent, used, s.ids, plan, s.route_w,
-        c.swiglu_clamp[il], s.ffn_c, f, c.n_latent, slots, n, st));
+    HY4_CHECK(hy4_gemv_experts_mixed(
+        l.gate_exps.type, l.gate_exps.data, ExpertBytes(l.gate_exps),
+        l.up_exps.type, l.up_exps.data, ExpertBytes(l.up_exps), s.latent, used,
+        s.ids, plan, s.route_w, c.swiglu_clamp[il], s.ffn_c, f, c.n_latent,
+        slots, n, st));
     HY4_CHECK(hy4_gemv_experts(l.down_exps.type, l.down_exps.data, nullptr,
                                ExpertBytes(l.down_exps), s.ffn_c, 1, s.ids,
                                plan, nullptr, 0.0f, s.ffn_a, c.n_latent, f,
@@ -2224,7 +2249,7 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
   // of their experts).
   const auto shared_type = [](int type) {
     return type == HY4_TYPE_Q8_0 || type == HY4_TYPE_Q4_K ||
-           type == HY4_TYPE_Q6_K;
+           type == HY4_TYPE_Q5_K || type == HY4_TYPE_Q6_K;
   };
   if (n > 1 && shared_type(l.gate_exps.type) && shared_type(l.up_exps.type) &&
       shared_type(l.down_exps.type)) {

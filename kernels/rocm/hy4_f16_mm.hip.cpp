@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <type_traits>
 
 #include "kernels/rocm/hy4_kernels.h"
 
@@ -112,6 +113,58 @@ struct Q4K {
     const uint2 low = q.qs[j / 2][part];
     const uint32_t b0 = (low.x >> (4 * (j % 2))) & 0x0f0f0f0fu;
     const uint32_t b1 = (low.y >> (4 * (j % 2))) & 0x0f0f0f0fu;
+    const half2_t s = __builtin_bit_cast(half2_t, affine);
+    const half2_t scale = {s.x, s.x}, bias = {s.y, s.y};
+    const half2_t magic = {static_cast<_Float16>(-1024.0f),
+                           static_cast<_Float16>(-1024.0f)};
+    uint32_t p[4];
+    magic8(b0, b1, p);
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+      out[i] = __builtin_bit_cast(
+          uint32_t, (__builtin_bit_cast(half2_t, p[i]) + magic) * scale + bias);
+  }
+};
+
+/* Q5_K (176 bytes: d, dmin, scales[12], qh[32], qs[128]). Same sub-block
+ * layout as Q4_K plus one high bit per value in qh[16 * part + 8 * h] at bit j
+ * for sub-block j. */
+struct Q5Lane {
+  u32x4 head;
+  uint2 qh[2];     // [part]
+  uint2 qs[4][2];  // [pair][part]
+};
+
+struct Q5K {
+  static constexpr int kBlockBytes = 176;
+  static constexpr bool kWide = false;
+  using Lane = Q5Lane;
+  static __device__ __forceinline__ Lane load(const uint8_t* b, int h) {
+    Lane q;
+    q.head = *reinterpret_cast<const u32x4*>(b);
+#pragma unroll
+    for (int part = 0; part < 2; ++part)
+      q.qh[part] = *reinterpret_cast<const uint2*>(b + 16 + 16 * part + 8 * h);
+#pragma unroll
+    for (int pair = 0; pair < 4; ++pair)
+#pragma unroll
+      for (int part = 0; part < 2; ++part)
+        q.qs[pair][part] = *reinterpret_cast<const uint2*>(b + 48 + 32 * pair +
+                                                           16 * part + 8 * h);
+    return q;
+  }
+  static __device__ __forceinline__ uint32_t affine(const Lane& q, int j) {
+    return k_affine(q.head, j);
+  }
+  static __device__ __forceinline__ void decode8(const Lane& q, int j, int part,
+                                                 uint32_t affine,
+                                                 uint32_t* out) {
+    const uint2 low = q.qs[j / 2][part];
+    const uint2 hi = q.qh[part];
+    const uint32_t b0 = ((low.x >> (4 * (j % 2))) & 0x0f0f0f0fu) |
+                        (((hi.x >> j) & 0x01010101u) << 4);
+    const uint32_t b1 = ((low.y >> (4 * (j % 2))) & 0x0f0f0f0fu) |
+                        (((hi.y >> j) & 0x01010101u) << 4);
     const half2_t s = __builtin_bit_cast(half2_t, affine);
     const half2_t scale = {s.x, s.x}, bias = {s.y, s.y};
     const half2_t magic = {static_cast<_Float16>(-1024.0f),
@@ -691,6 +744,8 @@ int dense_run(int type, const DenseArgs& a, uint32_t io, hipStream_t stream) {
       return dense_io<Q8>(a, io, stream);
     case HY4_TYPE_Q4_K:
       return dense_io<Q4K>(a, io, stream);
+    case HY4_TYPE_Q5_K:
+      return dense_io<Q5K>(a, io, stream);
     case HY4_TYPE_Q6_K:
       return dense_io<Q6K>(a, io, stream);
     default:
@@ -711,13 +766,14 @@ int dense_run(int type, const DenseArgs& a, uint32_t io, hipStream_t stream) {
  * silu(min(g, limit)) clamp(u, +-limit) as FP16 (no clamp for limit <= 0). */
 constexpr int kSlots = 128;
 
-template<typename F, typename X, bool kPair>
+template<typename F, typename FUp, typename X, bool kPair>
 __global__ __launch_bounds__(kThreads) void routed_f16_kernel(
-    const uint8_t* __restrict__ w0, const uint8_t* __restrict__ w1,
-    uint64_t expert_bytes, const X* __restrict__ x, uint32_t x_div,
-    const int32_t* __restrict__ rows, const int32_t* __restrict__ bounds,
-    const int32_t* __restrict__ tiles, const float* __restrict__ route_w,
-    float limit, void* __restrict__ y, uint32_t m, uint32_t k) {
+    const uint8_t* __restrict__ w0, uint64_t expert_bytes,
+    const uint8_t* __restrict__ w1, uint64_t up_expert_bytes,
+    const X* __restrict__ x, uint32_t x_div, const int32_t* __restrict__ rows,
+    const int32_t* __restrict__ bounds, const int32_t* __restrict__ tiles,
+    const float* __restrict__ route_w, float limit, void* __restrict__ y,
+    uint32_t m, uint32_t k) {
   /* The activation stages (2 x 128 x kPitch halves) and, after the K loop,
    * half the up sums (8 waves x 4 tiles x 8 x 32 floats) share one buffer. */
   constexpr int kActBytes = 2 * kSlots * kPitch * 2,
@@ -741,22 +797,33 @@ __global__ __launch_bounds__(kThreads) void routed_f16_kernel(
   const uint32_t row0 =
       kPair ? blockIdx.x * 128 + (wave % 8) * 16 : blockIdx.x * 256 + wave * 16;
   const uint32_t row = min(row0 + lane % 16, m - 1);
-  const uint64_t row_bytes = (uint64_t)k / 256 * F::kBlockBytes;
+  const uint64_t row_bytes0 = (uint64_t)k / 256 * F::kBlockBytes;
+  const uint64_t row_bytes1 = (uint64_t)k / 256 * FUp::kBlockBytes;
   const uint8_t* wr =
-      (mat ? w1 : w0) + (uint64_t)expert * expert_bytes + row * row_bytes;
+      mat ? (w1 + (uint64_t)expert * up_expert_bytes + row * row_bytes1)
+          : (w0 + (uint64_t)expert * expert_bytes + row * row_bytes0);
 
-  using L = KLoop<F, 8, X>;
+  using L0 = KLoop<F, 8, X>;
+  using L1 = KLoop<FUp, 8, X>;
+  static_assert(L0::kPer == L1::kPer, "matching activation staging");
   const uint32_t st = tid % kSlots, sh = tid / kSlots;
   const int32_t s_slot = slot_of[st];
   const X* xs = s_slot >= 0
-                    ? x + (uint64_t)(s_slot / (int)x_div) * k + L::kPer * sh
+                    ? x + (uint64_t)(s_slot / (int)x_div) * k + L0::kPer * sh
                     : nullptr;
 
   float8 acc[8];
 #pragma unroll
   for (int t = 0; t < 8; ++t)
     acc[t] = float8{};
-  L::run(reinterpret_cast<_Float16*>(smem), wr, xs, k, live, acc);
+  if constexpr (!kPair || std::is_same_v<F, FUp>) {
+    L0::run(reinterpret_cast<_Float16*>(smem), wr, xs, k, live, acc);
+  } else {
+    if (mat)
+      L1::run(reinterpret_cast<_Float16*>(smem), wr, xs, k, live, acc);
+    else
+      L0::run(reinterpret_cast<_Float16*>(smem), wr, xs, k, live, acc);
+  }
 
   if constexpr (kPair) {
     float* up = reinterpret_cast<float*>(smem);
@@ -835,23 +902,25 @@ __global__ __launch_bounds__(kThreads) void routed_f16_kernel(
   }
 }
 
-template<typename F>
-int routed_launch(const void* w, const void* w_up, uint64_t expert_bytes,
-                  const void* x, uint32_t x_div, const int32_t* rows,
-                  const int32_t* bounds, const int32_t* tiles, uint32_t n_tiles,
-                  const float* route_w, float limit, void* y, uint32_t m,
-                  uint32_t k, hipStream_t stream) {
+template<typename F, typename FUp>
+int routed_launch(const void* w, uint64_t expert_bytes, const void* w_up,
+                  uint64_t up_expert_bytes, const void* x, uint32_t x_div,
+                  const int32_t* rows, const int32_t* bounds,
+                  const int32_t* tiles, uint32_t n_tiles, const float* route_w,
+                  float limit, void* y, uint32_t m, uint32_t k,
+                  hipStream_t stream) {
   const auto* a = static_cast<const uint8_t*>(w);
   const auto* b = static_cast<const uint8_t*>(w_up);
   if (w_up)
-    routed_f16_kernel<F, _Float16, true>
+    routed_f16_kernel<F, FUp, _Float16, true>
         <<<dim3((m + 127) / 128, n_tiles), kThreads, 0, stream>>>(
-            a, b, expert_bytes, static_cast<const _Float16*>(x), x_div, rows,
-            bounds, tiles, route_w, limit, y, m, k);
+            a, expert_bytes, b, up_expert_bytes,
+            static_cast<const _Float16*>(x), x_div, rows, bounds, tiles,
+            route_w, limit, y, m, k);
   else
-    routed_f16_kernel<F, _Float16, false>
+    routed_f16_kernel<F, F, _Float16, false>
         <<<dim3((m + 255) / 256, n_tiles), kThreads, 0, stream>>>(
-            a, nullptr, expert_bytes, static_cast<const _Float16*>(x), x_div,
+            a, expert_bytes, nullptr, 0, static_cast<const _Float16*>(x), x_div,
             rows, bounds, tiles, nullptr, 0.0f, y, m, k);
   return hipGetLastError() == hipSuccess ? 0 : 1;
 }
@@ -945,29 +1014,66 @@ int hy4_f16_dense_pair(int type, const void* w1, void* out1, uint32_t m1,
                    io, stream);
 }
 
+int hy4_f16_routed_mixed(int type, const void* w, uint64_t expert_bytes,
+                         int up_type, const void* w_up,
+                         uint64_t up_expert_bytes, const void* x,
+                         uint32_t x_div, const int32_t* rows,
+                         const int32_t* bounds, const int32_t* tiles,
+                         uint32_t n_tiles, const float* route_w, float limit,
+                         void* y, uint32_t m, uint32_t k, hipStream_t stream) {
+  if (k % 256 != 0 || m == 0 || m % 16 != 0 || n_tiles == 0 || x_div == 0)
+    return 1;
+  const int eff_up = w_up ? up_type : type;
+  if (type == eff_up) {
+    switch (type) {
+      case HY4_TYPE_Q8_0:
+        return routed_launch<Q8, Q8>(w, expert_bytes, w_up, up_expert_bytes, x,
+                                     x_div, rows, bounds, tiles, n_tiles,
+                                     route_w, limit, y, m, k, stream);
+      case HY4_TYPE_Q4_K:
+        return routed_launch<Q4K, Q4K>(w, expert_bytes, w_up, up_expert_bytes,
+                                       x, x_div, rows, bounds, tiles, n_tiles,
+                                       route_w, limit, y, m, k, stream);
+      case HY4_TYPE_Q5_K:
+        return routed_launch<Q5K, Q5K>(w, expert_bytes, w_up, up_expert_bytes,
+                                       x, x_div, rows, bounds, tiles, n_tiles,
+                                       route_w, limit, y, m, k, stream);
+      case HY4_TYPE_Q6_K:
+        return routed_launch<Q6K, Q6K>(w, expert_bytes, w_up, up_expert_bytes,
+                                       x, x_div, rows, bounds, tiles, n_tiles,
+                                       route_w, limit, y, m, k, stream);
+      default:
+        return 1;
+    }
+  }
+  if (type == HY4_TYPE_Q4_K && eff_up == HY4_TYPE_Q6_K)
+    return routed_launch<Q4K, Q6K>(w, expert_bytes, w_up, up_expert_bytes, x,
+                                   x_div, rows, bounds, tiles, n_tiles, route_w,
+                                   limit, y, m, k, stream);
+  if (type == HY4_TYPE_Q4_K && eff_up == HY4_TYPE_Q5_K)
+    return routed_launch<Q4K, Q5K>(w, expert_bytes, w_up, up_expert_bytes, x,
+                                   x_div, rows, bounds, tiles, n_tiles, route_w,
+                                   limit, y, m, k, stream);
+  if (type == HY4_TYPE_Q5_K && eff_up == HY4_TYPE_Q6_K)
+    return routed_launch<Q5K, Q6K>(w, expert_bytes, w_up, up_expert_bytes, x,
+                                   x_div, rows, bounds, tiles, n_tiles, route_w,
+                                   limit, y, m, k, stream);
+  if (type == HY4_TYPE_Q6_K && eff_up == HY4_TYPE_Q4_K)
+    return routed_launch<Q6K, Q4K>(w, expert_bytes, w_up, up_expert_bytes, x,
+                                   x_div, rows, bounds, tiles, n_tiles, route_w,
+                                   limit, y, m, k, stream);
+  return 1;
+}
+
 int hy4_f16_routed(int type, const void* w, const void* w_up,
                    uint64_t expert_bytes, const void* x, uint32_t x_div,
                    const int32_t* rows, const int32_t* bounds,
                    const int32_t* tiles, uint32_t n_tiles, const float* route_w,
                    float limit, void* y, uint32_t m, uint32_t k,
                    hipStream_t stream) {
-  if (k % 256 != 0 || m == 0 || m % 16 != 0 || n_tiles == 0 || x_div == 0)
-    return 1;
-  switch (type) {
-    case HY4_TYPE_Q8_0:
-      return routed_launch<Q8>(w, w_up, expert_bytes, x, x_div, rows, bounds,
-                               tiles, n_tiles, route_w, limit, y, m, k, stream);
-    case HY4_TYPE_Q4_K:
-      return routed_launch<Q4K>(w, w_up, expert_bytes, x, x_div, rows, bounds,
-                                tiles, n_tiles, route_w, limit, y, m, k,
-                                stream);
-    case HY4_TYPE_Q6_K:
-      return routed_launch<Q6K>(w, w_up, expert_bytes, x, x_div, rows, bounds,
-                                tiles, n_tiles, route_w, limit, y, m, k,
-                                stream);
-    default:
-      return 1;
-  }
+  return hy4_f16_routed_mixed(type, w, expert_bytes, type, w_up, expert_bytes,
+                              x, x_div, rows, bounds, tiles, n_tiles, route_w,
+                              limit, y, m, k, stream);
 }
 
 uint32_t hy4_f16_routed_plan(const int32_t* ids, uint32_t slots,

@@ -1698,10 +1698,13 @@ void TestAttnSoftmax() {
 // Random Q8_0, Q4_K or Q6_K rows as raw blocks, and their values from the
 // ggml reference dequantization (dequantize_row_q4_K / _q6_K).
 std::vector<uint8_t> RandomQuant(int type, std::size_t rows, std::size_t k) {
-  const std::size_t bytes = type == HY4_TYPE_Q8_0   ? 34
+  const std::size_t bytes = type == HY4_TYPE_Q5_0   ? 22
+                            : type == HY4_TYPE_Q8_0 ? 34
                             : type == HY4_TYPE_Q4_K ? 144
+                            : type == HY4_TYPE_Q5_K ? 176
                                                     : 210;
-  const std::size_t values = type == HY4_TYPE_Q8_0 ? 32 : 256;
+  const std::size_t values =
+      (type == HY4_TYPE_Q5_0 || type == HY4_TYPE_Q8_0) ? 32 : 256;
   std::uniform_int_distribution<int> byte(0, 255), s(1, 60);
   std::vector<uint8_t> v(rows * k / values * bytes);
   for (auto& b : v)
@@ -1713,9 +1716,9 @@ std::vector<uint8_t> RandomQuant(int type, std::size_t rows, std::size_t k) {
       std::memcpy(b + at, &h, 2);
     };
     // Weights of magnitude up to about 0.1, as in a trained model.
-    if (type == HY4_TYPE_Q8_0) {
+    if (type == HY4_TYPE_Q5_0 || type == HY4_TYPE_Q8_0) {
       put(0, (float)s(g_rng) / 65536.0f);
-    } else if (type == HY4_TYPE_Q4_K) {
+    } else if (type == HY4_TYPE_Q4_K || type == HY4_TYPE_Q5_K) {
       put(0, (float)s(g_rng) / 262144.0f);
       put(2, (float)s(g_rng) / 262144.0f);
     } else {
@@ -1727,6 +1730,26 @@ std::vector<uint8_t> RandomQuant(int type, std::size_t rows, std::size_t k) {
 
 std::vector<double> Dequant(int type, const std::vector<uint8_t>& v) {
   std::vector<double> y;
+  if (type == HY4_TYPE_Q5_0) {
+    for (std::size_t i = 0; i < v.size(); i += 22) {
+      const uint8_t* b = &v[i];
+      uint16_t dh;
+      std::memcpy(&dh, b, 2);
+      const double d = HalfValue(dh);
+      const uint32_t qh = (uint32_t)b[2] | ((uint32_t)b[3] << 8) |
+                          ((uint32_t)b[4] << 16) | ((uint32_t)b[5] << 24);
+      const uint8_t* qs = b + 6;
+      for (int j = 0; j < 16; ++j) {
+        const int q = (int)(qs[j] & 0x0f) | (int)(((qh >> j) & 1u) << 4);
+        y.push_back(d * (q - 16));
+      }
+      for (int j = 0; j < 16; ++j) {
+        const int q = (int)(qs[j] >> 4) | (int)(((qh >> (j + 16)) & 1u) << 4);
+        y.push_back(d * (q - 16));
+      }
+    }
+    return y;
+  }
   if (type == HY4_TYPE_Q8_0) {
     for (std::size_t i = 0; i < v.size(); i += 34) {
       uint16_t d;
@@ -1736,15 +1759,17 @@ std::vector<double> Dequant(int type, const std::vector<uint8_t>& v) {
     }
     return y;
   }
-  if (type == HY4_TYPE_Q4_K) {
-    for (std::size_t i = 0; i < v.size(); i += 144) {
+  if (type == HY4_TYPE_Q4_K || type == HY4_TYPE_Q5_K) {
+    const std::size_t stride = type == HY4_TYPE_Q5_K ? 176 : 144;
+    for (std::size_t i = 0; i < v.size(); i += stride) {
       const uint8_t* b = &v[i];
       uint16_t dh, mh;
       std::memcpy(&dh, b, 2);
       std::memcpy(&mh, b + 2, 2);
       const double d = HalfValue(dh), dmin = HalfValue(mh);
       const uint8_t* sc = b + 4;
-      const uint8_t* q = b + 16;
+      const uint8_t* qh = type == HY4_TYPE_Q5_K ? b + 16 : nullptr;
+      const uint8_t* q = b + (type == HY4_TYPE_Q5_K ? 48 : 16);
       const auto scale_min = [&](int j, int* scale, int* min) {
         if (j < 4) {
           *scale = sc[j] & 63;
@@ -1758,10 +1783,14 @@ std::vector<double> Dequant(int type, const std::vector<uint8_t>& v) {
         int s1, m1, s2, m2;
         scale_min(is, &s1, &m1);
         scale_min(is + 1, &s2, &m2);
-        for (int l = 0; l < 32; ++l)
-          y.push_back(d * s1 * (q[l] & 0xF) - dmin * m1);
-        for (int l = 0; l < 32; ++l)
-          y.push_back(d * s2 * (q[l] >> 4) - dmin * m2);
+        for (int l = 0; l < 32; ++l) {
+          const int hi = qh ? (((qh[l] >> is) & 1) << 4) : 0;
+          y.push_back(d * s1 * ((q[l] & 0xF) | hi) - dmin * m1);
+        }
+        for (int l = 0; l < 32; ++l) {
+          const int hi = qh ? (((qh[l] >> (is + 1)) & 1) << 4) : 0;
+          y.push_back(d * s2 * ((q[l] >> 4) | hi) - dmin * m2);
+        }
       }
     }
     return y;
@@ -1928,7 +1957,7 @@ void TestBf16() {
 void TestExpertGemv() {
   const uint32_t m = 70, k = 512;
   std::mt19937 rng(17);
-  for (int type : {HY4_TYPE_Q8_0, HY4_TYPE_Q4_K, HY4_TYPE_Q6_K})
+  for (int type : {HY4_TYPE_Q8_0, HY4_TYPE_Q4_K, HY4_TYPE_Q5_K, HY4_TYPE_Q6_K})
     for (auto [n_exp, used] : {std::pair<uint32_t, uint32_t>{6, 3}, {24, 16}}) {
       const std::string name = "experts type " + std::to_string(type) +
                                " used " + std::to_string(used);
@@ -2020,7 +2049,8 @@ void TestDecodeGemv() {
   Expect(hipMalloc(&scratch, hy4_gemv_scratch_bytes()) == hipSuccess &&
              hipMemset(scratch, 0, hy4_gemv_scratch_bytes()) == hipSuccess,
          "gemv scratch");
-  for (int type : {HY4_TYPE_Q8_0, HY4_TYPE_Q4_K, HY4_TYPE_Q6_K}) {
+  for (int type :
+       {HY4_TYPE_Q8_0, HY4_TYPE_Q4_K, HY4_TYPE_Q5_K, HY4_TYPE_Q6_K}) {
     const std::string name = "gemv type " + std::to_string(type);
     for (uint32_t m : {96u, 70u}) {
       const auto wq = RandomQuant(type, m, k);
@@ -2111,7 +2141,7 @@ void TestDecodeGemv() {
       }
     }
   }
-  for (int type : {HY4_TYPE_Q8_0, HY4_TYPE_Q4_K, HY4_TYPE_Q6_K})
+  for (int type : {HY4_TYPE_Q8_0, HY4_TYPE_Q4_K, HY4_TYPE_Q5_K, HY4_TYPE_Q6_K})
     for (uint32_t n : {1u, 2u, 6u, 16u}) {  // the lane and split layouts
       const uint32_t m = 96;
       const auto wq = RandomQuant(type, m, k);
@@ -2182,6 +2212,7 @@ void TestF16Matmul() {
   };
   for (const Case& c : {Case{HY4_TYPE_Q8_0, 272, 512, 150, 1, "q8_0"},
                         Case{HY4_TYPE_Q4_K, 48, 256, 37, 1, "q4_k"},
+                        Case{HY4_TYPE_Q5_K, 64, 512, 53, 1, "q5_k"},
                         Case{HY4_TYPE_Q6_K, 32, 512, 130, 3, "q6_k grouped"}}) {
     const auto w = RandomQuant(c.type, (std::size_t)c.m * c.groups, c.k);
     const auto x = Random((std::size_t)c.n * c.groups * c.k);
@@ -2957,6 +2988,184 @@ int main() {
   TestSgemm();
   TestBf16();
   TestMoeShared();
+  // Q5_0 Engram + Q5_0 indexer pair + mixed Q4_K/Q6_K & Q5_K routed experts.
+  {
+    const uint32_t n = 7, cols = 8, d = 96;
+    const auto q5_rows = RandomQuant(HY4_TYPE_Q5_0, n * cols, d);
+    const auto q5_dec = Dequant(HY4_TYPE_Q5_0, q5_rows);
+    const auto valid = Random(n * cols, 0.0f, 1.0f);
+    const auto norm_w = Random(cols * d, 0.5f, 1.5f);
+    float* out = Device(std::vector<float>(n * cols * d));
+    Expect(hy4_engram_rows_q5_0(Device(q5_rows), Device(valid), Device(norm_w),
+                                out, n, cols, d, 1e-6f, nullptr) == 0,
+           "engram_rows_q5_0 status");
+    std::vector<double> want(n * cols * d);
+    for (uint32_t t = 0; t < n; ++t)
+      for (uint32_t c = 0; c < cols; ++c) {
+        double ss = 0;
+        const std::size_t off = ((std::size_t)t * cols + c) * d;
+        for (uint32_t i = 0; i < d; ++i)
+          ss += q5_dec[off + i] * q5_dec[off + i];
+        const double s = 1.0 / std::sqrt(ss / d + 1e-6);
+        for (uint32_t i = 0; i < d; ++i)
+          want[off + i] =
+              q5_dec[off + i] * s * norm_w[c * d + i] * valid[t * cols + c];
+      }
+    Near(Host(out, n * cols * d), want, 2e-5, "engram_rows_q5_0");
+
+    // Q5_0 grouped & pair strided (indexer 128x128).
+    const uint32_t m = 128, k = 128;
+    const auto w1 = RandomQuant(HY4_TYPE_Q5_0, m, k);
+    const auto w2 = RandomQuant(HY4_TYPE_Q5_0, m, k);
+    const auto d1 = Dequant(HY4_TYPE_Q5_0, w1);
+    const auto d2 = Dequant(HY4_TYPE_Q5_0, w2);
+    auto *dw1 = Device(w1), *dw2 = Device(w2);
+    for (uint32_t nt : {1u, 5u, 37u}) {
+      const auto x = Random(nt * k, -2.0f, 2.0f);
+      float* dx = Device(x);
+      float* y1 = Device(std::vector<float>(nt * m));
+      float* yp = Device(std::vector<float>(nt * 2 * m));
+      Expect(hy4_gemv_q5_0_grouped(dw1, dx, y1, m, k, 1, nt, k, 0, m, 0,
+                                   nullptr) == 0 &&
+                 hy4_gemv_q5_0_pair_strided(dw1, dw2, dx, yp, m, k, nt,
+                                            nullptr) == 0,
+             "gemv_q5_0 status");
+      std::vector<double> want1(nt * m), wantp(nt * 2 * m);
+      for (uint32_t t = 0; t < nt; ++t)
+        for (uint32_t r = 0; r < m; ++r) {
+          double a1 = 0, a2 = 0;
+          for (uint32_t c = 0; c < k; ++c) {
+            a1 += d1[r * k + c] * x[t * k + c];
+            a2 += d2[r * k + c] * x[t * k + c];
+          }
+          want1[t * m + r] = a1;
+          wantp[t * 2 * m + r] = a1;
+          wantp[t * 2 * m + m + r] = a2;
+        }
+      Near(Host(y1, nt * m), want1, 2e-5, "gemv_q5_0_grouped");
+      Near(Host(yp, nt * 2 * m), wantp, 2e-5, "gemv_q5_0_pair_strided");
+    }
+
+    // Mixed Q4_K gate + Q6_K up routed experts (decode & prefill) + Q5_K down.
+    const uint32_t experts = 8, used = 4, f = 64, lat = 512, out_d = 48;
+    const uint64_t g_bytes = (uint64_t)f * lat / 256 * 144;
+    const uint64_t u_bytes = (uint64_t)f * lat / 256 * 210;
+    const uint64_t d_bytes = (uint64_t)out_d * f / 256 * 176;
+    const auto wg = RandomQuant(HY4_TYPE_Q4_K, (std::size_t)experts * f, lat);
+    const auto wu = RandomQuant(HY4_TYPE_Q6_K, (std::size_t)experts * f, lat);
+    const auto wd =
+        RandomQuant(HY4_TYPE_Q5_K, (std::size_t)experts * out_d, lat);
+    const auto gd = Dequant(HY4_TYPE_Q4_K, wg);
+    const auto ud = Dequant(HY4_TYPE_Q6_K, wu);
+    const auto dd = Dequant(HY4_TYPE_Q5_K, wd);
+    auto *dwg = Device(wg), *dwu = Device(wu), *dwd = Device(wd);
+    std::mt19937 rng(42);
+    for (uint32_t nt : {1u, 3u, 8u, 16u}) {
+      const uint32_t slots = nt * used;
+      std::vector<int32_t> ids(slots);
+      for (uint32_t t = 0; t < nt; ++t)
+        for (uint32_t j = 0; j < used; ++j)
+          ids[t * used + j] = (int32_t)((t + j) % experts);
+      const auto x = Random(nt * lat);
+      const auto rw = Random(slots, 0.1f, 1.0f);
+      int32_t* did = Device(ids);
+      int32_t* dplan = Device(std::vector<int32_t>(hy4_expert_plan_ints()));
+      Expect(hy4_expert_plan(did, slots, dplan, nullptr) == 0,
+             "mixed experts plan");
+      float *dx = Device(x), *drw = Device(rw);
+      std::vector<double> want_m(slots * f);
+      for (uint32_t j = 0; j < slots; ++j) {
+        const uint64_t e = ids[j];
+        const float* xr = x.data() + (j / used) * lat;
+        for (uint32_t r = 0; r < f; ++r) {
+          double g = 0, u = 0;
+          for (uint32_t c = 0; c < lat; ++c) {
+            g += gd[(e * f + r) * lat + c] * xr[c];
+            u += ud[(e * f + r) * lat + c] * xr[c];
+          }
+          want_m[j * f + r] = g / (1.0 + std::exp(-g)) * u * rw[j];
+        }
+      }
+      std::vector<float> one;
+      for (uint32_t cols_m : {1u, nt}) {
+        float* y = Device(std::vector<float>(slots * f));
+        Expect(hy4_gemv_experts_mixed(
+                   HY4_TYPE_Q4_K, dwg, g_bytes, HY4_TYPE_Q6_K, dwu, u_bytes, dx,
+                   used, did, cols_m > 1 ? dplan : nullptr, drw, 0.0f, y, f,
+                   lat, slots, cols_m, nullptr) == 0,
+               "gemv_experts_mixed status");
+        const auto got = Host(y, slots * f);
+        if (cols_m == 1) {
+          Near(got, want_m, 1e-5, "gemv_experts_mixed q4k+q6k");
+          one = got;
+        } else {
+          Expect(got == one, "gemv_experts_mixed shared == single");
+        }
+      }
+    }
+    // Prefill mixed Q4_K gate + Q6_K up, and Q5_K down (with f_k = 256).
+    {
+      const uint32_t pf_n = 40, pf_slots = pf_n * used;
+      std::vector<int32_t> ids(pf_slots);
+      for (uint32_t s = 0; s < pf_slots; ++s)
+        ids[s] = (int32_t)(rng() % experts);
+      const auto x = Random(pf_n * lat);
+      std::vector<uint16_t> xh(x.size());
+      for (std::size_t i = 0; i < x.size(); ++i)
+        xh[i] = HalfBits(x[i]);
+      const auto rw = Random(pf_slots, 0.1f, 1.0f);
+      std::vector<int32_t> rows(pf_slots), bounds(experts + 1),
+          tiles(hy4_f16_routed_max_tiles(pf_slots, experts));
+      const uint32_t n_tiles =
+          hy4_f16_routed_plan(ids.data(), pf_slots, experts, rows.data(),
+                              bounds.data(), tiles.data());
+      auto* dmid = Device(std::vector<uint16_t>(pf_slots * f));
+      Expect(hy4_f16_routed_mixed(HY4_TYPE_Q4_K, dwg, g_bytes, HY4_TYPE_Q6_K,
+                                  dwu, u_bytes, Device(xh), used, Device(rows),
+                                  Device(bounds), Device(tiles), n_tiles,
+                                  Device(rw), 0.0f, dmid, f, lat, nullptr) == 0,
+             "f16_routed_mixed status");
+      const auto mh = Host(dmid, pf_slots * f);
+      std::vector<float> got(mh.size());
+      for (std::size_t i = 0; i < mh.size(); ++i)
+        got[i] = (float)HalfValue(mh[i]);
+      std::vector<double> want_mid(pf_slots * f);
+      for (uint32_t s = 0; s < pf_slots; ++s) {
+        const uint64_t e = ids[s];
+        const uint16_t* xr = xh.data() + (s / used) * lat;
+        for (uint32_t r = 0; r < f; ++r) {
+          double g = 0, u = 0;
+          for (uint32_t c = 0; c < lat; ++c) {
+            const double xv = HalfValue(xr[c]);
+            g += gd[(e * f + r) * lat + c] * xv;
+            u += ud[(e * f + r) * lat + c] * xv;
+          }
+          want_mid[s * f + r] = g / (1.0 + std::exp(-g)) * u * rw[s];
+        }
+      }
+      Near(got, want_mid, 4e-3, "f16_routed_mixed q4k+q6k");
+      // Also test Q5_K routed down (k = lat = 512, m = out_d = 48).
+      float* ddown = Device(std::vector<float>(pf_slots * out_d));
+      Expect(hy4_f16_routed(
+                 HY4_TYPE_Q5_K, dwd, nullptr, (uint64_t)out_d * lat / 256 * 176,
+                 Device(xh), used, Device(rows), Device(bounds), Device(tiles),
+                 n_tiles, nullptr, 0.0f, ddown, out_d, lat, nullptr) == 0,
+             "f16_routed q5_k down status");
+      std::vector<double> want_dn(pf_slots * out_d);
+      for (uint32_t s = 0; s < pf_slots; ++s) {
+        const uint64_t e = ids[s];
+        const uint16_t* xr = xh.data() + (s / used) * lat;
+        for (uint32_t r = 0; r < out_d; ++r) {
+          double a = 0;
+          for (uint32_t c = 0; c < lat; ++c)
+            a += dd[(e * out_d + r) * lat + c] * HalfValue(xr[c]);
+          want_dn[s * out_d + r] = a;
+        }
+      }
+      Near(Host(ddown, pf_slots * out_d), want_dn, 2e-3, "f16_routed q5_k");
+    }
+    (void)d_bytes;
+  }
   if (g_failures) {
     std::fprintf(stderr, "%d failures\n", g_failures);
     return 1;

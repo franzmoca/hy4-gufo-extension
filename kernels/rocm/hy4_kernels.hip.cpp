@@ -24,6 +24,26 @@ struct BlockQ8_0 {
 };
 static_assert(sizeof(BlockQ8_0) == 34, "Q8_0 block layout");
 
+struct BlockQ5_0 {
+  __half d;
+  uint8_t qh[4];
+  uint8_t qs[16];
+};
+static_assert(sizeof(BlockQ5_0) == 22, "Q5_0 block layout");
+
+__device__ __forceinline__ uint32_t Q5_0Qh(const BlockQ5_0& blk) {
+  return (uint32_t)blk.qh[0] | ((uint32_t)blk.qh[1] << 8) |
+         ((uint32_t)blk.qh[2] << 16) | ((uint32_t)blk.qh[3] << 24);
+}
+
+__device__ __forceinline__ float DequantQ5_0(const BlockQ5_0& blk, uint32_t qh,
+                                             float d, uint32_t j) {
+  const uint32_t q4 =
+      j < 16 ? (uint32_t)(blk.qs[j] & 0x0fu) : (uint32_t)(blk.qs[j - 16] >> 4);
+  const uint32_t hi = (qh >> j) & 1u;
+  return d * (float)((int)(q4 | (hi << 4)) - 16);
+}
+
 __device__ __forceinline__ float WarpSum(float v) {
   for (int o = warpSize / 2; o > 0; o >>= 1) v += __shfl_xor(v, o);
   return v;
@@ -771,6 +791,116 @@ __global__ void GemvQ8_0Grouped(const BlockQ8_0* w, const float* x, float* y,
       const float s = WarpSum(acc[j][t]);
       if (lane == 0 && r0 + j < m)
         y[t * y_tok + g * y_grp + r0 + j] = s;
+    }
+}
+
+template<uint32_t R>
+__global__ void GemvQ5_0Grouped(const BlockQ5_0* w, const float* x, float* y,
+                                uint32_t m, uint32_t k, uint32_t n,
+                                uint64_t x_tok, uint64_t x_grp, uint64_t y_tok,
+                                uint64_t y_grp) {
+  const uint32_t lane = threadIdx.x % warpSize;
+  const uint32_t r0 =
+      (blockIdx.x * (blockDim.x / warpSize) + threadIdx.x / warpSize) * R;
+  const uint32_t g = blockIdx.y;
+  if (r0 >= m)
+    return;
+  const uint32_t nb = k / 32;
+  float acc[R][kMaxTok] = {};
+  const uint32_t sub = lane % 8;  // 4-quant slice within a 32-value block
+  for (uint32_t b = lane / 8; b < nb; b += warpSize / 8) {
+    float wq[R][4];
+#pragma unroll
+    for (uint32_t j = 0; j < R; ++j) {
+      const BlockQ5_0& blk = w[((uint64_t)g * m + min(r0 + j, m - 1)) * nb + b];
+      const float d = __half2float(blk.d);
+      const uint32_t qh = Q5_0Qh(blk);
+      const uint32_t base = sub * 4;
+      wq[j][0] = DequantQ5_0(blk, qh, d, base);
+      wq[j][1] = DequantQ5_0(blk, qh, d, base + 1);
+      wq[j][2] = DequantQ5_0(blk, qh, d, base + 2);
+      wq[j][3] = DequantQ5_0(blk, qh, d, base + 3);
+    }
+    const uint32_t i = b * 32 + sub * 4;
+#pragma unroll
+    for (uint32_t t = 0; t < kMaxTok; ++t) {
+      if (t >= n)
+        break;
+      const float* xt = x + t * x_tok + g * x_grp + i;
+      const float x0 = xt[0], x1 = xt[1], x2 = xt[2], x3 = xt[3];
+#pragma unroll
+      for (uint32_t j = 0; j < R; ++j)
+        acc[j][t] +=
+            wq[j][0] * x0 + wq[j][1] * x1 + wq[j][2] * x2 + wq[j][3] * x3;
+    }
+  }
+#pragma unroll
+  for (uint32_t j = 0; j < R; ++j)
+#pragma unroll
+    for (uint32_t t = 0; t < kMaxTok; ++t) {
+      if (t >= n)
+        break;
+      const float s = WarpSum(acc[j][t]);
+      if (lane == 0 && r0 + j < m)
+        y[t * y_tok + g * y_grp + r0 + j] = s;
+    }
+}
+
+template<uint32_t R>
+__global__ void GemvQ5_0PairGrouped(const BlockQ5_0* w1, const BlockQ5_0* w2,
+                                    const float* x, float* y, uint32_t m,
+                                    uint32_t k, uint32_t n) {
+  const uint32_t lane = threadIdx.x % warpSize;
+  const uint32_t r0 =
+      (blockIdx.x * (blockDim.x / warpSize) + threadIdx.x / warpSize) * R;
+  if (r0 >= m)
+    return;
+  const uint32_t t0 = blockIdx.z * kMaxTok;
+  if (t0 >= n)
+    return;
+  const uint32_t nt = n - t0 < kMaxTok ? n - t0 : kMaxTok;
+  x += (uint64_t)t0 * k;
+  y += (uint64_t)t0 * 2 * m;
+  const uint32_t mat = blockIdx.y;
+  const BlockQ5_0* w = mat == 0 ? w1 : w2;
+  const uint32_t nb = k / 32;
+  float acc[R][kMaxTok] = {};
+  const uint32_t sub = lane % 8;
+  for (uint32_t b = lane / 8; b < nb; b += warpSize / 8) {
+    float wq[R][4];
+#pragma unroll
+    for (uint32_t j = 0; j < R; ++j) {
+      const BlockQ5_0& blk = w[(uint64_t)min(r0 + j, m - 1) * nb + b];
+      const float d = __half2float(blk.d);
+      const uint32_t qh = Q5_0Qh(blk);
+      const uint32_t base = sub * 4;
+      wq[j][0] = DequantQ5_0(blk, qh, d, base);
+      wq[j][1] = DequantQ5_0(blk, qh, d, base + 1);
+      wq[j][2] = DequantQ5_0(blk, qh, d, base + 2);
+      wq[j][3] = DequantQ5_0(blk, qh, d, base + 3);
+    }
+    const uint32_t i = b * 32 + sub * 4;
+#pragma unroll
+    for (uint32_t t = 0; t < kMaxTok; ++t) {
+      if (t >= nt)
+        break;
+      const float* xt = x + (uint64_t)t * k + i;
+      const float x0 = xt[0], x1 = xt[1], x2 = xt[2], x3 = xt[3];
+#pragma unroll
+      for (uint32_t j = 0; j < R; ++j)
+        acc[j][t] +=
+            wq[j][0] * x0 + wq[j][1] * x1 + wq[j][2] * x2 + wq[j][3] * x3;
+    }
+  }
+#pragma unroll
+  for (uint32_t j = 0; j < R; ++j)
+#pragma unroll
+    for (uint32_t t = 0; t < kMaxTok; ++t) {
+      if (t >= nt)
+        break;
+      const float s = WarpSum(acc[j][t]);
+      if (lane == 0 && r0 + j < m)
+        y[(uint64_t)t * 2 * m + mat * m + r0 + j] = s;
     }
 }
 
@@ -1686,6 +1816,33 @@ __global__ void EngramRows(const uint8_t* rows, const float* valid, const float*
   if (threadIdx.x < d) {
     out[((uint64_t)t * cols + c) * d + threadIdx.x] =
         v * scale * norm_w[(uint64_t)c * d + threadIdx.x] * valid[(uint64_t)t * cols + c];
+  }
+}
+
+__global__ void EngramRowsQ5_0(const uint8_t* rows, const float* valid,
+                               const float* norm_w, float* out, uint32_t cols,
+                               uint32_t d, float eps) {
+  __shared__ float scratch[32];
+  const uint32_t t = blockIdx.y;
+  const uint32_t c = blockIdx.x;
+  const uint32_t nb = d / 32;
+  const BlockQ5_0* r =
+      reinterpret_cast<const BlockQ5_0*>(rows) + ((uint64_t)t * cols + c) * nb;
+  float v = 0.0f;
+  float ss = 0.0f;
+  if (threadIdx.x < d) {
+    const BlockQ5_0& blk = r[threadIdx.x >> 5];
+    const float ds = __half2float(blk.d);
+    const uint32_t qh = Q5_0Qh(blk);
+    v = DequantQ5_0(blk, qh, ds, threadIdx.x & 31u);
+    ss = v * v;
+  }
+  ss = BlockSum(ss, scratch);
+  const float scale = rsqrtf(ss / (float)d + eps);
+  if (threadIdx.x < d) {
+    out[((uint64_t)t * cols + c) * d + threadIdx.x] =
+        v * scale * norm_w[(uint64_t)c * d + threadIdx.x] *
+        valid[(uint64_t)t * cols + c];
   }
 }
 
@@ -3617,6 +3774,49 @@ int hy4_gemv_q8_0_pair_strided(const void* w1, const void* w2, const float* x,
   return Status();
 }
 
+int hy4_gemv_q5_0_grouped(const void* w, const float* x, float* y, uint32_t m,
+                          uint32_t k, uint32_t groups, uint32_t n,
+                          uint64_t x_tok, uint64_t x_grp, uint64_t y_tok,
+                          uint64_t y_grp, hipStream_t stream) {
+  if (k % 32)
+    return 1;
+  for (uint32_t t0 = 0; t0 < n; t0 += kMaxTok) {
+    const uint32_t nt = n - t0 < kMaxTok ? n - t0 : kMaxTok;
+    const uint32_t rows = nt > 1 ? 4 : 1;
+    const uint32_t blocks =
+        (m + RowsPerBlock() * rows - 1) / (RowsPerBlock() * rows);
+    if (rows == 4)
+      GemvQ5_0Grouped<4><<<dim3(blocks, groups), kBlock, 0, stream>>>(
+          (const BlockQ5_0*)w, x + t0 * x_tok, y + t0 * y_tok, m, k, nt, x_tok,
+          x_grp, y_tok, y_grp);
+    else
+      GemvQ5_0Grouped<1><<<dim3(blocks, groups), kBlock, 0, stream>>>(
+          (const BlockQ5_0*)w, x + t0 * x_tok, y + t0 * y_tok, m, k, nt, x_tok,
+          x_grp, y_tok, y_grp);
+  }
+  return Status();
+}
+
+int hy4_gemv_q5_0_pair_strided(const void* w1, const void* w2, const float* x,
+                               float* y, uint32_t m, uint32_t k, uint32_t n,
+                               hipStream_t stream) {
+  if (n == 0)
+    return 0;
+  if (k % 32)
+    return 1;
+  const uint32_t rows = n > 1 ? 4 : 1;
+  const uint32_t blocks =
+      (m + RowsPerBlock() * rows - 1) / (RowsPerBlock() * rows);
+  const uint32_t chunks = (n + kMaxTok - 1) / kMaxTok;
+  if (rows == 4)
+    GemvQ5_0PairGrouped<4><<<dim3(blocks, 2, chunks), kBlock, 0, stream>>>(
+        (const BlockQ5_0*)w1, (const BlockQ5_0*)w2, x, y, m, k, n);
+  else
+    GemvQ5_0PairGrouped<1><<<dim3(blocks, 2, chunks), kBlock, 0, stream>>>(
+        (const BlockQ5_0*)w1, (const BlockQ5_0*)w2, x, y, m, k, n);
+  return Status();
+}
+
 int hy4_rope(float* x, const int32_t* pos, uint32_t n, uint32_t heads, uint64_t tok_stride, uint64_t head_stride,
              uint32_t offset, uint32_t n_rot, float base, hipStream_t stream) {
   return hy4_rope_3d(x, pos, nullptr, n, heads, tok_stride, head_stride, offset,
@@ -3860,6 +4060,19 @@ int hy4_engram_rows(const uint8_t* rows, const float* valid, const float* norm_w
   if (n == 0) return 0;
   if (d > 128) return 1;
   EngramRows<<<dim3(cols, n), 128, 0, stream>>>(rows, valid, norm_w, out, cols, d, eps);
+  return Status();
+}
+
+int hy4_engram_rows_q5_0(const uint8_t* rows, const float* valid,
+                         const float* norm_w, float* out, uint32_t n,
+                         uint32_t cols, uint32_t d, float eps,
+                         hipStream_t stream) {
+  if (n == 0)
+    return 0;
+  if (d > 128 || d % 32 != 0)
+    return 1;
+  EngramRowsQ5_0<<<dim3(cols, n), 128, 0, stream>>>(rows, valid, norm_w, out,
+                                                    cols, d, eps);
   return Status();
 }
 

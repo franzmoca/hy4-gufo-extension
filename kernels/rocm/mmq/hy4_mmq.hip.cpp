@@ -459,8 +459,9 @@ int hy4_mmq_moe_vec_impl(
 // run time; the template parameter only selects the activation quantization
 // layout, which is the canonical Q8_1 for every type here.
 #define HY4_MMQ_TYPED_CASES(X) \
-  X(GGML_TYPE_Q8_0)             \
-  X(GGML_TYPE_Q4_K)             \
+  X(GGML_TYPE_Q8_0)            \
+  X(GGML_TYPE_Q4_K)            \
+  X(GGML_TYPE_Q5_K)            \
   X(GGML_TYPE_Q6_K)
 
 extern "C" int hy4_mmq_moe_vec_typed(int type, const void* W, const float* X,
@@ -550,5 +551,8 @@ template void mul_mat_q_case<GGML_TYPE_Q8_0>(
     hy4_ggml_hip_context & ctx, const mmq_args & args, hipStream_t stream);
 template void mul_mat_q_case<GGML_TYPE_Q4_K>(
     hy4_ggml_hip_context & ctx, const mmq_args & args, hipStream_t stream);
+template void mul_mat_q_case<GGML_TYPE_Q5_K>(hy4_ggml_hip_context& ctx,
+                                             const mmq_args& args,
+                                             hipStream_t stream);
 template void mul_mat_q_case<GGML_TYPE_Q6_K>(
     hy4_ggml_hip_context & ctx, const mmq_args & args, hipStream_t stream);
