@@ -77,6 +77,41 @@ not a few hundredths. Quality itself is the perplexity in
 accepted, never the reply: on the same prompts it accepts 76% of drafts on
 code and 100% on copying, as on `Q4_K_M`.
 
+## bartowski imatrix GGUF (`Q4_K_L`, 2026-12-06)
+
+[bartowski/Hy4-flash-GGUF](https://huggingface.co/bartowski/Hy4-flash-GGUF)
+`Q4_K_L` (98.68 GiB resident, 5 shards) mixes `Q4_K` gate with `Q6_K` up on 20
+of 41 MoE layers, uses `Q5_K` on `blk.11..13.ffn_down_exps`, `Q8_0` on all
+attention projections and the LM head, and `Q5_0` on the 24 `128×128` indexer
+compressor matrices and the disk-backed Engram table (`per_layer_token_embd`).
+
+| check | result |
+| --- | --- |
+| `hy4flash.kernels` double-precision GPU reference (`Q5_0` Engram & indexer, `Q5_K` GEMV/WMMA, fused mixed `Q4_K`+`Q6_K` decode & prefill) | passed |
+| verify passes (`--passcheck 4` and `--passcheck 8`, 400-token context) | 0.0000 max logit diff across all 42 layers |
+| KL against the llama.cpp Xylolabs `Q4_K_M` base (`base_f16.kld`) | 0.1105 ± 0.0079, same top 88.91% (`Q5_0` Engram); 0.1135 ± 0.0092, same top 89.99% (FP8 Engram) |
+
+### Three-way perplexity comparison (`hy4_eval_probe`, 36,846 scored tokens)
+
+Measured on the same build across four corpora (all scored with `--ppl 4096` on
+the second half of each 4,096-token chunk, or `--kl` on `base_f16.kld`; lower is
+better). The rightmost column swaps only bartowski's `Q5_0` Engram shard (40.6
+GiB) for the native `FP8` Engram shard from Xylolabs (63.4 GiB, zero extra RAM;
+see `tools/engram_split.py`):
+
+| Corpus | Scored tokens | EXL3 `sc_4.00bpw` (76.1 GiB) | Xylolabs `Q4_K_M` (91.1 GiB) | bartowski `Q4_K_L` (`Q5_0` Engram, 98.7 GiB) | bartowski `Q4_K_L` (FP8 Engram, 98.7 GiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| WikiText-2 test (`8 × 4096`) | 16,376 | 47.677 | 48.159 | 48.466 | **47.293** |
+| Gufo docs (`base_f16.kld`, unclamped / clamped) | 4,094 | 15.971 / 15.439 | 15.117 / 14.682 | 15.631 / 15.119 | **14.502 / 14.060** |
+| Engineering notes (`docs/EXPERIMENTS.md`, `4 × 4096`) | 8,188 | **35.248** | 38.416 | 36.260 | 35.803 |
+| C++/HIP code (`runtime/hy4_forward.cpp`, `4 × 4096`) | 8,188 | **3.142** | 3.219 | 3.315 | 3.222 |
+
+Quantizing the 63B-parameter Engram table to `Q5_0` costs 1.3–7.2% perplexity
+across all four corpora. Restoring the full `FP8` Engram shard makes bartowski
+`Q4_K_L` beat Xylolabs `Q4_K_M` on every prose/documentation corpus (and match
+it on code) and beat EXL3 `sc_4.00bpw` on WikiText-2 and Gufo docs, while EXL3
+remains best on engineering notes and C++ code at 22.6 GiB less resident RAM.
+
 ## Vision
 
 The reference is Tencent's Transformers implementation (PR #50903, the

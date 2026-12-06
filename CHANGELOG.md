@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.4.0 (2026-12-06)
+
+Built on upstream Gufo `616aafff`; needs extension API 0.3.43 or later.
+
+- **EXL3 safetensors checkpoints:** native `K=2..8` trellis loader and `gfx1151`
+  GEMV/WMMA-GEMM kernels with disk-backed EXL3 Engram rows, fused decode SwiGLU,
+  verify-pass expert deduplication, overlapped shared-expert prefill, and FP32
+  GEMM prompt passes for binary16 routers and projections. On `sc_4.00bpw`
+  (76.12 GiB resident), AR decode reaches 20.4 tok/s and `pp2048` 842 tok/s.
+- **AngelSlim `DFly2-B6` drafter:** auto-detected 3-layer MoE drafter with
+  attentive correction, quantized on GPU to 2.0 GiB resident, with adaptive
+  draft length up to 5 tokens.
+- **bartowski imatrix GGUFs (`Q4_K_M`, `Q4_K_L`, etc.):** native `Q5_K` GEMV,
+  FP16 WMMA and MMQ kernels, fused mixed-type routed experts (`Q4_K` gate +
+  `Q6_K` up) for decode, verify and prefill, and `Q5_0` disk-backed Engram and
+  single-launch `grid.z` indexer compressor kernels. On `Q4_K_L` (98.68 GiB
+  resident), `--passcheck 4/8` is bit-exact (0.0000 max logit diff), AR decode
+  reaches 18.81 tok/s, and `pp2048` 911.0 tok/s.
+- **Shared FP8 Engram workflow:** added standalone `tools/engram_split.py`
+  (adapted from `ds41-gufo-extension`) to re-label a reflink copy of the full
+  FP8 Engram shard (`--shard 2 --of 5`) for bartowski builds, lowering
+  perplexity across all four tested corpora (WikiText-2 48.47 → 47.29, Gufo
+  docs 15.63 → 14.50).
+
 ## 0.3.1 (2026-11-25)
 
 Built on upstream Gufo `abebd1c0`; needs extension API 0.3.43 or later.

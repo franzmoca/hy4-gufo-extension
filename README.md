@@ -39,6 +39,21 @@ checkpoint directory to `-m`. On `sc_4.00bpw`, the trunk takes 76.1 GiB
 resident (15 GiB less than `Q4_K_M`), decodes at 20.4 tok/s AR and 40 to 61
 tok/s with `DFly2-B6`, and prefills at 800 to 825 tok/s.
 
+[bartowski/Hy4-flash-GGUF](https://huggingface.co/bartowski/Hy4-flash-GGUF)
+imatrix builds (`Q4_K_M`, `Q4_K_L`, etc.) also load natively with fused mixed
+`Q4_K`/`Q6_K` experts, `Q5_K` experts, and `Q5_0` indexer/Engram kernels. On
+`Q4_K_L` (98.7 GiB resident), AR decode reaches 18.8 tok/s and `pp2048` 911
+tok/s. Because bartowski quantizes the disk-backed Engram shard (`shard 2 of 5`)
+to `Q5_0`, you can optionally swap in the full native `FP8` Engram shard from
+Xylolabs (`Hy4-flash-Q4_K_M-00002-of-00002.gguf`, 0 extra RAM, free via reflink
+on Btrfs/XFS) with `tools/engram_split.py` for lower perplexity
+([docs/QUALITY.md](docs/QUALITY.md)):
+
+```sh
+python3 tools/engram_split.py Hy4-flash-Q4_K_M-00002-of-00002.gguf \
+  Hy4-flash-Q4_K_L-00002-of-00005.gguf --shard 2 --of 5
+```
+
 ## Build with Gufo
 
 ```sh
@@ -56,14 +71,14 @@ cmake --build --preset release --parallel 4
 ## Install as a module
 
 `gufo extension install` builds the extension against the Gufo you run, so it
-needs the extension API of the pinned revision (0.3.43, Gufo `main` `abebd1c0`)
+needs the extension API of the pinned revision (0.3.43, Gufo `main` `616aafff`)
 or later in the same 0.3 series. The v0.35.0 release, and the `latest`
 container built from it, report API 0.3.20 and are rejected. Use the `edge`
 container, which follows `main`:
 
 ```sh
 podman pull ghcr.io/gufo-org/toolboxes/gufo-runtime:edge
-gufo extension install https://github.com/franzmoca/hy4-gufo-extension@v0.3.1 --yes
+gufo extension install https://github.com/franzmoca/hy4-gufo-extension@v0.4.0 --yes
 ```
 
 Mount the extensions volume at `/home/gufo/.local/share/gufo/extensions` so
