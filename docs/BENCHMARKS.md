@@ -134,3 +134,29 @@ GGUF, with both [AngelSlim/Hy4-flash-DFly2-B6](https://huggingface.co/AngelSlim/
 | Math word problem (`T=0`) | **40.4 tok/s** (63.5% acc) | 38.5 tok/s (66.4% acc) | 36.9 tok/s (61.0% acc) | 36.2 tok/s (72.9% acc) |
 | Creative story (`T=0.7`) | **26.7 tok/s** (39.4% acc) | 23.5 tok/s (60.4% acc) | 23.3 tok/s (33.8% acc) | 21.1 tok/s (55.7% acc) |
 | Total GPU resident | 78.1 GiB | 77.0 GiB | 93.1 GiB | 91.9 GiB |
+
+## bartowski imatrix `Q4_K_L` (2026-12-06)
+
+Measured on AMD Strix Halo `gfx1151` on the same build (`hy4_eval_probe`, warm
+second pass of `--repeat 2 --gen 128` on `docs/EXPERIMENTS.md`) against
+Xylolabs `Q4_K_M` and EXL3 `sc_4.00bpw`:
+
+| Metric | EXL3 `sc_4.00bpw` | Xylolabs `Q4_K_M` | bartowski `Q4_K_L` |
+| --- | ---: | ---: | ---: |
+| Resident GPU weights | **76.12 GiB** | 91.09 GiB | 98.68 GiB |
+| Load time | 37–41 s | 16–20 s | **17.1 s** |
+| Warm `pp2048` | 841.8 tok/s | 909.2 tok/s | **911.0 tok/s** |
+| Warm `pp4096` | 865.6 tok/s | **929.0 tok/s** | 882.4 tok/s |
+| Cold `pp2048` Engram gather | 0.338 s | 0.377 s | **0.298 s** (`Q5_0` 66 B/row) |
+| Decode `tg128` (d=2048) | **20.45 tok/s** | 18.66 tok/s | **18.81 tok/s** |
+| Decode `tg128` (d=4096) | **20.41 tok/s** | 18.65 tok/s | **18.80 tok/s** |
+
+`bartowski Q4_K_L` edges out Xylolabs `Q4_K_M` in single-user AR decode despite
+being 7.6 GiB larger resident because its LM head is `Q8_0` (~1.72 ms/tok)
+rather than `F16` (~3.3 ms/tok), more than offsetting the 20 `Q6_K` MoE layers
+and 3 `Q5_K` layers with fused mixed `Q4_K`+`Q6_K` kernels. With `gufo serve llm`
+and `DFly2-B6` (100.7 GiB resident together, 21.5 s load), `bartowski Q4_K_L`
+decodes at **36.5 tok/s** on Python code (62.4% acc), **41.1 tok/s** on math
+(69.0% acc), and **80.5 tok/s** on verbatim copy (98.0% acc). See
+[QUALITY.md](QUALITY.md#bartowski-imatrix-gguf-q4_k_l-2026-12-06) for the
+four-corpus perplexity comparison with `Q5_0` vs `FP8` Engram tables.

@@ -15,6 +15,7 @@
 #include <gufo/ext/gguf_reader.hpp>
 #include <string>
 
+#include "kernels/rocm/hy4_kernels.h"
 #include "runtime/hy4_config.hpp"
 #include "runtime/hy4_engram.hpp"
 #include "runtime/hy4_internal.hpp"
@@ -90,12 +91,24 @@ std::unique_ptr<Model> Model::Load(const std::string& trunk_path,
       *error = "missing per_layer_token_embd.weight (the Engram shard)";
       return nullptr;
     }
+    const int etype = static_cast<int>(t->type);
+    std::uint32_t row_bytes = 0;
+    if (etype == HY4_TYPE_F8_E4M3) {
+      row_bytes = c.engram_dim;
+    } else if (etype == HY4_TYPE_Q5_0 && c.engram_dim % 32 == 0) {
+      row_bytes = (c.engram_dim / 32) * 22;
+    } else {
+      *error = "hy4: unsupported per_layer_token_embd.weight type " +
+               std::to_string(etype);
+      return nullptr;
+    }
     // Every hashed row must fall inside the table.
     std::uint64_t rows = 0;
     for (std::size_t i = 0; i < c.engram_primes.size(); ++i) {
       rows = std::max<std::uint64_t>(rows, std::uint64_t{c.engram_offsets[i]} + c.engram_primes[i]);
     }
-    if (rows > t->dimensions[1] || t->size_bytes < t->dimensions[1] * c.engram_dim) {
+    if (rows > t->dimensions[1] ||
+        t->size_bytes < t->dimensions[1] * row_bytes) {
       *error = "Engram table is smaller than its hash ranges";
       return nullptr;
     }
@@ -105,18 +118,20 @@ std::unique_ptr<Model> Model::Load(const std::string& trunk_path,
     for (const auto& region : r.GetMappedRegions()) {
       const auto* first = static_cast<const std::uint8_t*>(region.data);
       if (first && data >= first &&
-          data + t->dimensions[1] * c.engram_dim <= first + region.size)
+          data + t->dimensions[1] * row_bytes <= first + region.size)
         shard = &region;
     }
     if (!shard || !platform::FileValid(shard->file_descriptor)) {
       *error = "hy4: the Engram table's shard has no file to read";
       return nullptr;
     }
+    m->engram_type_ = etype;
+    m->engram_row_bytes_ = row_bytes;
     m->engram_reader_ = EngramReader::Open(
         shard->file_descriptor,
         static_cast<std::uint64_t>(
             data - static_cast<const std::uint8_t*>(shard->data)),
-        t->dimensions[1], c.engram_dim, error);
+        t->dimensions[1], row_bytes, error);
     if (!m->engram_reader_)
       return nullptr;
     m->engram_prime_inv_.resize(c.engram_primes.size(), 0);
