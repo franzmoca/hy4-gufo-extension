@@ -1,6 +1,6 @@
 {
   description = "Pinned Gufo source-extension package";
-  inputs.gufo.url = "github:gufo-org/gufo/616aafff9f1a7f34e5614e7b950dbad840685812";
+  inputs.gufo.url = "github:gufo-org/gufo/4d83997a667b3e527eb481fa146de97ec96d4137";
   outputs = { self, gufo }: {
     packages.x86_64-linux.default = gufo.packages.x86_64-linux.default.override {
       extensions = [ self.outPath ];

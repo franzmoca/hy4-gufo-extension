@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.5.0 (2026-12-10)
+
+Built on upstream Gufo `4d83997a` (API 0.3.84); needs extension API 0.3.43 or
+later. No extension code changes: the upstream changes since `616aafff` reach
+Hy4 through a rebuild.
+
+- **Serving:** the shortest remaining prompt prefills first, with aging, so
+  prompts arriving together no longer share one late first token. `/health`
+  answers while every connection is busy, CORS preflights pass, and requests
+  with a missing or empty `model` go to Hy4.
+- **Tool calls and reasoning:** call markup split across stream pieces is held
+  until complete, and closed thinking blocks no longer count against the
+  reasoning budget.
+- **Prompt cache and memory:** image cache identity matches at a live
+  frontier's reused length, state page reclaim waits for evicted pages to be
+  read back, and `--cache-ram-reserve-bytes` leaves a fixed RAM reserve. The
+  text cache identity now includes the GPU architecture, so existing disk
+  prefix caches are not reused after the update.
+- **Toolchain:** development builds need Rust 1.89 or later.
+
 ## 0.4.0 (2026-12-06)
 
 Built on upstream Gufo `616aafff`; needs extension API 0.3.43 or later.
