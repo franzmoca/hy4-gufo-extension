@@ -21,17 +21,22 @@
 // decoding passes. --keepcheck N verifies the prompt's last N tokens and
 // checks that after Keep the device draws from the kept row.
 
+#include <hip/hip_runtime.h>
+#include <hipblas/hipblas.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <numeric>
 #include <span>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "runtime/hy4_runtime.hpp"
@@ -100,6 +105,7 @@ int main(int argc, char** argv) {
   std::uint32_t ctx = 8192;
   std::string logits_path;
   std::string hidden_prefix;
+  std::string calib_dir;
   std::uint32_t ppl = 0;
   std::string kl_path;
   bool kl_decode = false;
@@ -116,6 +122,8 @@ int main(int argc, char** argv) {
     else if (a == "--logits") logits_path = argv[i + 1];
     else if (a == "--hidden")
       hidden_prefix = argv[i + 1];
+    else if (a == "--calib-dump")
+      calib_dir = argv[i + 1];
     else if (a == "--ppl") ppl = static_cast<std::uint32_t>(std::atoi(argv[i + 1]));
     else if (a == "--kl") kl_path = argv[i + 1];
     else if (a == "--kl-decode") {
@@ -152,6 +160,172 @@ int main(int argc, char** argv) {
   }
 
   std::vector<float> logits;
+  if (!calib_dir.empty()) {
+    std::filesystem::create_directories(calib_dir);
+    struct CalibState {
+      std::string dir;
+      std::uint32_t n_expert_used = 16;
+      hipblasHandle_t blas = nullptr;
+      float* dH = nullptr;
+      std::size_t dH_cap = 0;
+      std::vector<float> hTmp;
+      // Accumulated double-precision Hessians keyed by filename (e.g. "layer_01_H_attn_in.f32")
+      std::unordered_map<std::string, std::vector<double>> hess;
+      std::unordered_map<std::string, std::uint64_t> counts;
+      std::uint64_t moe_tokens = 0;
+
+      void EnsureDH(std::size_t elems) {
+        if (elems > dH_cap) {
+          if (dH) (void)hipFree(dH);
+          (void)hipMalloc(&dH, elems * sizeof(float));
+          dH_cap = elems;
+        }
+        if (hTmp.size() < elems) hTmp.resize(elems);
+      }
+
+      void AccumGram(const std::string& key, const void* x_dev, bool is_f16,
+                     std::uint32_t rows, std::uint32_t cols,
+                     std::uint32_t blk_size, hipStream_t st) {
+        (void)hipblasSetStream(blas, st);
+        const std::uint32_t n_blk = cols / blk_size;
+        const std::size_t blk_elems = std::size_t{blk_size} * blk_size;
+        EnsureDH(blk_elems);
+        auto& acc = hess[key];
+        if (acc.empty()) acc.assign(n_blk * blk_elems, 0.0);
+        counts[key] += rows;
+        const float one = 1.0f, zero = 0.0f;
+        const hipDataType dt = is_f16 ? HIP_R_16F : HIP_R_32F;
+        const std::size_t elem_b = is_f16 ? 2 : 4;
+        for (std::uint32_t b = 0; b < n_blk; ++b) {
+          const void* ptr =
+              static_cast<const std::uint8_t*>(x_dev) + std::size_t{b} * blk_size * elem_b;
+          (void)hipblasGemmEx(blas, HIPBLAS_OP_N, HIPBLAS_OP_T,
+                              static_cast<int>(blk_size), static_cast<int>(blk_size),
+                              static_cast<int>(rows), &one,
+                              ptr, dt, static_cast<int>(cols),
+                              ptr, dt, static_cast<int>(cols),
+                              &zero, dH, HIP_R_32F, static_cast<int>(blk_size),
+                              HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
+          (void)hipMemcpyAsync(hTmp.data(), dH, blk_elems * sizeof(float),
+                               hipMemcpyDeviceToHost, st);
+          (void)hipStreamSynchronize(st);
+          double* dst = acc.data() + std::size_t{b} * blk_elems;
+          for (std::size_t i = 0; i < blk_elems; ++i) dst[i] += hTmp[i];
+        }
+      }
+    } cs;
+    cs.dir = calib_dir;
+    cs.n_expert_used = model->config().n_expert_used;
+    (void)hipblasCreate(&cs.blas);
+
+    auto tap = [](void* user, int layer, hy4::CalibPoint pt, const void* data,
+                  const std::int32_t* ids, const float* route_w,
+                  std::uint32_t rows, std::uint32_t cols, hipStream_t st) {
+      auto* s = static_cast<CalibState*>(user);
+      char pfx[32];
+      if (layer >= 0) std::snprintf(pfx, sizeof(pfx), "layer_%02d", layer);
+      else std::snprintf(pfx, sizeof(pfx), "head");
+
+      switch (pt) {
+        case hy4::CalibPoint::kAttnIn:
+          s->AccumGram(std::string(pfx) + "_H_attn_in.f32", data, false, rows, cols, cols, st);
+          break;
+        case hy4::CalibPoint::kWqAOut:
+          s->AccumGram(std::string(pfx) + "_H_wqa_out.f32", data, false, rows, cols, cols, st);
+          break;
+        case hy4::CalibPoint::kWoInHalf:
+          s->AccumGram(std::string(pfx) + "_H_wo_blk1024.f32", data, true, rows, cols, 1024, st);
+          break;
+        case hy4::CalibPoint::kFfnIn:
+          s->AccumGram(std::string(pfx) + "_H_ffn_in.f32", data, false, rows, cols, cols, st);
+          break;
+        case hy4::CalibPoint::kL0DownHalf:
+          s->AccumGram(std::string(pfx) + "_H_l0down_blk1536.f32", data, true, rows, cols, 1536, st);
+          break;
+        case hy4::CalibPoint::kShexpDownHalf:
+          s->AccumGram(std::string(pfx) + "_H_shexp_down.f32", data, true, rows, cols, cols, st);
+          break;
+        case hy4::CalibPoint::kRoutedUpHalf:
+          s->AccumGram(std::string(pfx) + "_H_routed_up.f32", data, true, rows, cols, cols, st);
+          break;
+        case hy4::CalibPoint::kHeadIn:
+          s->AccumGram("head_H_in.f32", data, false, rows, cols, cols, st);
+          break;
+        case hy4::CalibPoint::kMoeLatent: {
+          const std::size_t lat_bytes = std::size_t{rows} * cols * 2;
+          const std::size_t slots = std::size_t{rows} * s->n_expert_used;
+          std::vector<std::uint16_t> hLat(std::size_t{rows} * cols);
+          std::vector<std::int32_t> hIds32(slots);
+          std::vector<float> hRw(slots);
+          (void)hipMemcpyAsync(hLat.data(), data, lat_bytes, hipMemcpyDeviceToHost, st);
+          (void)hipMemcpyAsync(hIds32.data(), ids, slots * 4, hipMemcpyDeviceToHost, st);
+          (void)hipMemcpyAsync(hRw.data(), route_w, slots * 4, hipMemcpyDeviceToHost, st);
+          (void)hipStreamSynchronize(st);
+          std::vector<std::int16_t> hIds16(slots);
+          for (std::size_t i = 0; i < slots; ++i)
+            hIds16[i] = static_cast<std::int16_t>(hIds32[i]);
+          std::ofstream(s->dir + "/" + pfx + "_moe_lat.f16",
+                        std::ios::binary | std::ios::app)
+              .write(reinterpret_cast<const char*>(hLat.data()),
+                     static_cast<std::streamsize>(lat_bytes));
+          std::ofstream(s->dir + "/" + pfx + "_moe_ids.i16",
+                        std::ios::binary | std::ios::app)
+              .write(reinterpret_cast<const char*>(hIds16.data()),
+                     static_cast<std::streamsize>(slots * 2));
+          std::ofstream(s->dir + "/" + pfx + "_moe_rw.f32",
+                        std::ios::binary | std::ios::app)
+              .write(reinterpret_cast<const char*>(hRw.data()),
+                     static_cast<std::streamsize>(slots * 4));
+          if (layer == 1) s->moe_tokens += rows;
+          break;
+        }
+      }
+    };
+
+    // Remove any stale appended MoE files before capture
+    for (std::uint32_t il = 0; il < model->config().n_layer; ++il) {
+      char pfx[32];
+      std::snprintf(pfx, sizeof(pfx), "layer_%02u", il);
+      std::filesystem::remove(calib_dir + "/" + pfx + "_moe_lat.f16");
+      std::filesystem::remove(calib_dir + "/" + pfx + "_moe_ids.i16");
+      std::filesystem::remove(calib_dir + "/" + pfx + "_moe_rw.f32");
+    }
+
+    const std::uint32_t chunk_len = 2048;
+    const std::size_t n_chunks = prompt.size() / chunk_len;
+    const auto ct0 = std::chrono::steady_clock::now();
+    for (std::size_t ch = 0; ch < n_chunks; ++ch) {
+      auto s = model->CreateSession(chunk_len + 16, &error);
+      if (!s) {
+        std::fprintf(stderr, "calib session failed: %s\n", error.c_str());
+        return 1;
+      }
+      s->SetCalibTap(tap, &cs);
+      std::span<const std::int32_t> span(prompt.data() + ch * chunk_len, chunk_len);
+      if (!s->Evaluate(span, nullptr, false, &error, true)) {
+        std::fprintf(stderr, "calib evaluate failed: %s\n", error.c_str());
+        return 1;
+      }
+      std::fprintf(stderr, "calib chunk %zu/%zu done (%.1f s)\n", ch + 1, n_chunks,
+                   Seconds(ct0, std::chrono::steady_clock::now()));
+    }
+
+    // Flush normalized (divided by token count) FP32 dense Hessians to disk!
+    for (const auto& [name, acc] : cs.hess) {
+      const double inv = 1.0 / std::max<double>(1.0, static_cast<double>(cs.counts[name]));
+      std::vector<float> out(acc.size());
+      for (std::size_t i = 0; i < acc.size(); ++i) out[i] = static_cast<float>(acc[i] * inv);
+      std::ofstream(calib_dir + "/" + name, std::ios::binary)
+          .write(reinterpret_cast<const char*>(out.data()),
+                 static_cast<std::streamsize>(out.size() * sizeof(float)));
+    }
+    if (cs.dH) (void)hipFree(cs.dH);
+    (void)hipblasDestroy(cs.blas);
+    std::fprintf(stderr, "calib dump complete: %zu dense Hessians + %llu MoE tokens -> %s (%.1f s)\n",
+                 cs.hess.size(), static_cast<unsigned long long>(cs.moe_tokens),
+                 calib_dir.c_str(), Seconds(ct0, std::chrono::steady_clock::now()));
+    return 0;
+  }
   if (!hidden_prefix.empty()) {
     struct All {
       std::vector<float> h;

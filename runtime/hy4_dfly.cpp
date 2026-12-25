@@ -884,7 +884,8 @@ bool Drafter::DraftBatch(std::span<const Session* const> sessions,
   Buffers& b = *buf_;
   hipStream_t st = target_.stream();
   const Exec ex{st, target_.blas_, false, target_.gemv_scratch_,
-                target_.exl3_scratch_.xh ? &target_.exl3_scratch_ : nullptr};
+                target_.exl3_scratch_.xh ? &target_.exl3_scratch_ : nullptr,
+                target_.halotq_scratch_.xq ? &target_.halotq_scratch_ : nullptr};
   // Session s's block is rows s * B .. s * B + B - 1.
   const std::uint32_t n = ns * B;
   ++batches_;

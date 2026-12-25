@@ -18,6 +18,7 @@
 
 #include "exl3/reference.hpp"
 #include "exl3/rocm/exl3.hpp"
+#include "halotq/rocm/halotq.hpp"
 #include "kernels/rocm/hy4_kernels.h"
 #include "kernels/rocm/mmq/hy4_mmq.h"
 #include "runtime/hy4_engram.hpp"
@@ -168,6 +169,16 @@ bool MatVec(const Tensor& w, const float* x, float* y, std::uint32_t m,
         return Fail(error, "hy4: EXL3 dense GEMV failed");
       return true;
     }
+    case kTypeHaloTq: {
+      if (!ex.halotq_scratch)
+        return Fail(error, "hy4: missing HaloTQ scratch");
+      if (!halotq::rocm::HaloTqDense(
+              w.halotq, xh ? nullptr : x,
+              xh ? reinterpret_cast<const __half*>(xh) : nullptr, y, nullptr, n,
+              batched, *ex.halotq_scratch, stream))
+        return Fail(error, "hy4: HaloTQ dense projection failed");
+      return true;
+    }
     default:
       break;
   }
@@ -177,6 +188,19 @@ bool MatVec(const Tensor& w, const float* x, float* y, std::uint32_t m,
 bool DenseF16(const Tensor& w, const void* x, void* y, std::uint32_t m,
               std::uint32_t k, std::uint32_t n, std::uint32_t io,
               const Exec& ex, std::string* error) {
+  if (w.type == kTypeHaloTq) {
+    if (!ex.halotq_scratch || w.dims.size() < 2 || w.dims[0] != k ||
+        w.dims[1] != m)
+      return Fail(error, "hy4: invalid HaloTQ DenseF16 projection");
+    const float* xf = (io & HY4_F16_X_HALF) ? nullptr : static_cast<const float*>(x);
+    const __half* xh = (io & HY4_F16_X_HALF) ? static_cast<const __half*>(x) : nullptr;
+    float* yf = (io & HY4_F16_OUT_HALF) ? nullptr : static_cast<float*>(y);
+    __half* yh = (io & HY4_F16_OUT_HALF) ? static_cast<__half*>(y) : nullptr;
+    if (!halotq::rocm::HaloTqDense(w.halotq, xf, xh, yf, yh, n, true,
+                                   *ex.halotq_scratch, ex.stream))
+      return Fail(error, "hy4: HaloTQ DenseF16 failed");
+    return true;
+  }
   if (w.type == kTypeExl3) {
     if (!ex.exl3_scratch || w.dims.size() < 2 || w.dims[0] != k ||
         w.dims[1] != m)
@@ -244,6 +268,17 @@ bool MatVecPair(const Tensor& w1, float* y1, std::uint32_t m1, const Tensor& w2,
     if (exl3::rocm::Exl3LinearGroup(jobs, 2, *ex.exl3_scratch, ex.stream))
       return true;
   }
+  if (w1.type == kTypeHaloTq && w2.type == kTypeHaloTq && ex.halotq_scratch &&
+      w1.dims.size() >= 2 && w1.dims[0] == k && w1.dims[1] == m1 &&
+      w2.dims.size() >= 2 && w2.dims[0] == k && w2.dims[1] == m2) {
+    const bool batched = n > Model::kVecMax || ex.prompt;
+    if (!halotq::rocm::HaloTqDensePair(
+            w1.halotq, y1, w2.halotq, y2, xh ? nullptr : x,
+            xh ? reinterpret_cast<const __half*>(xh) : nullptr, n, batched,
+            *ex.halotq_scratch, ex.stream))
+      return Fail(error, "hy4: HaloTQ MatVecPair failed");
+    return true;
+  }
   return MatVec(w1, x, y1, m1, k, n, ex, error, xh) &&
          MatVec(w2, x, y2, m2, k, n, ex, error, xh);
 }
@@ -280,6 +315,13 @@ bool SwigluVec(const Tensor& gate, const Tensor& up, float* a, float* b,
 bool MatVecGate(const Tensor& w, const float* x, float* gate, float* y,
                 std::uint32_t m, std::uint32_t k, std::uint32_t n,
                 const Exec& ex, std::string* error) {
+  if (w.type == kTypeHaloTq && ex.halotq_scratch && n <= Model::kVecMax &&
+      !ex.prompt) {
+    if (!halotq::rocm::HaloTqDense(w.halotq, x, nullptr, nullptr, nullptr, n,
+                                   false, *ex.halotq_scratch, ex.stream, y))
+      return Fail(error, "hy4: HaloTQ MatVecGate failed");
+    return true;
+  }
   if (DecodeGemv(w, m, k, n, ex)) {
     HY4_CHECK(hy4_gemv_gate(w.type, w.data, x, y, m, k, n, ex.gemv_scratch,
                             ex.stream));
@@ -294,6 +336,13 @@ bool MatVecGate(const Tensor& w, const float* x, float* gate, float* y,
 bool MatVecAdd(const Tensor& w, const float* x, const float* add, float* y,
                std::uint32_t m, std::uint32_t k, std::uint32_t n,
                const Exec& ex, std::string* error) {
+  if (w.type == kTypeHaloTq && ex.halotq_scratch && n <= Model::kVecMax &&
+      !ex.prompt) {
+    if (!halotq::rocm::HaloTqDense(w.halotq, x, nullptr, y, nullptr, n, false,
+                                   *ex.halotq_scratch, ex.stream, nullptr, add))
+      return Fail(error, "hy4: HaloTQ MatVecAdd failed");
+    return true;
+  }
   if (DecodeGemv(w, m, k, n, ex)) {
     HY4_CHECK(hy4_gemv_add(w.type, w.data, x, add, y, m, k, n, ex.gemv_scratch,
                            ex.stream));
@@ -536,6 +585,37 @@ bool Model::AllocScratch(std::string* error) {
       return Fail(error, "hy4: EXL3 scratch allocation failed");
     }
     exl3_scratch_ = {xh, kXhElems, partial, kPartialElems, done, kDoneElems};
+  }
+  bool has_halotq = weights_.output.type == kTypeHaloTq;
+  for (const Layer& l : weights_.layers) {
+    if (l.wq_a.type == kTypeHaloTq || l.wq_b.type == kTypeHaloTq ||
+        l.wo.type == kTypeHaloTq || l.attn_gate.type == kTypeHaloTq ||
+        l.ffn_gate.type == kTypeHaloTq || l.gate_exps.type == kTypeHaloTq ||
+        l.routed_down.type == kTypeHaloTq || l.gate_shexp.type == kTypeHaloTq) {
+      has_halotq = true;
+      break;
+    }
+  }
+  if (has_halotq) {
+    const std::uint32_t hmax =
+        *std::max_element(config_.n_head.begin(), config_.n_head.end());
+    const std::size_t dense_elems =
+        std::size_t{max_chunk_} *
+        std::max<std::size_t>({std::size_t{hmax} * config_.head_v,
+                               config_.n_ff_dense, config_.n_embd});
+    const std::size_t moe_elems =
+        std::size_t{max_chunk_} * std::max<std::size_t>(1, config_.n_expert_used) *
+        std::max(config_.n_ff_exp, config_.n_latent);
+    const std::size_t max_elems = std::max(dense_elems, moe_elems);
+    const std::size_t xq_words = max_elems / 4;
+    const std::size_t xs_floats = max_elems / 128;
+    std::uint32_t* xq = nullptr;
+    float* xs = nullptr;
+    if (!DeviceAlloc(&xq, xq_words, owned) ||
+        !DeviceAlloc(&xs, xs_floats, owned)) {
+      return Fail(error, "hy4: HaloTQ scratch allocation failed");
+    }
+    halotq_scratch_ = {xq, xq_words, xs, xs_floats};
   }
   std::uint8_t* sample_scratch = nullptr;
   hy4_sample_result* sample_out = nullptr;
@@ -810,7 +890,8 @@ bool Session::EnsureLogits(std::string* error) const {
   hipStream_t st = model_->stream_;
   if (model_->head_.sketch) {
     // The pass kept its head inputs instead of its logits.
-    const Exec ex{st, model_->blas_, false, model_->gemv_scratch_, nullptr};
+    const Exec ex{st, model_->blas_, false, model_->gemv_scratch_, nullptr,
+                  model_->halotq_scratch_.xq ? &model_->halotq_scratch_ : nullptr};
     if (!MatVec(model_->weights_.output,
                 model_->head_.x +
                     std::size_t{logits_row0_} * model_->config_.n_embd,
@@ -1321,7 +1402,8 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
   hipStream_t st = m.stream_;
   const bool prompt = first.prompt_pass_;
   const Exec ex{st, m.blas_, prompt, m.gemv_scratch_,
-                m.exl3_scratch_.xh ? &m.exl3_scratch_ : nullptr};
+                m.exl3_scratch_.xh ? &m.exl3_scratch_ : nullptr,
+                m.halotq_scratch_.xq ? &m.halotq_scratch_ : nullptr};
   // Each part's rows follow the previous part's.
   std::vector<Rows> rows;
   std::uint32_t n = 0;
@@ -1536,7 +1618,7 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
   auto reads_f32 = [&](const Tensor& t) {
     const bool quantized = t.type == HY4_TYPE_Q8_0 || t.type == HY4_TYPE_Q4_K ||
                            t.type == HY4_TYPE_Q5_K || t.type == HY4_TYPE_Q6_K ||
-                           t.type == kTypeExl3;
+                           t.type == kTypeExl3 || t.type == kTypeHaloTq;
     return !quantized || t.dims.size() < 2 || c.n_embd % 256 != 0 ||
            t.dims[1] % 16 != 0;
   };
@@ -1587,9 +1669,15 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
     }
 
     const bool attn_needs_f32 = c.has_indexer[il] || reads_f32(l.wq_a) ||
-                                reads_f32(l.wkv_a) || reads_f32(l.attn_gate);
+                                reads_f32(l.wkv_a) || reads_f32(l.attn_gate) ||
+                                first.calib_tap_ != nullptr;
     HY4_CHECK(boundary(l.hc_attn_fn, l.hc_attn_scale, l.hc_attn_base, s.post,
                        c.hc_magnitude, l.attn_norm, true, attn_needs_f32));
+    if (batched && first.calib_tap_) {
+      first.calib_tap_(first.calib_user_, static_cast<int>(il),
+                       CalibPoint::kAttnIn, s.cur, nullptr, nullptr, n,
+                       c.n_embd, st);
+    }
     if (!Attention(rows, il, n, error))
       return false;
     // Attention normed s.y in batched passes only.
@@ -1597,10 +1685,16 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
     if (!batched)
       y_norm = l.attn_post_norm.f32();
 
-    const bool ffn_needs_f32 =
-        il >= c.n_dense_lead || reads_f32(l.ffn_gate) || reads_f32(l.ffn_up);
+    const bool ffn_needs_f32 = il >= c.n_dense_lead || reads_f32(l.ffn_gate) ||
+                               reads_f32(l.ffn_up) ||
+                               first.calib_tap_ != nullptr;
     HY4_CHECK(boundary(l.hc_ffn_fn, l.hc_ffn_scale, l.hc_ffn_base, s.post,
                        c.hc_magnitude, l.ffn_norm, true, ffn_needs_f32));
+    if (batched && first.calib_tap_) {
+      first.calib_tap_(first.calib_user_, static_cast<int>(il),
+                       CalibPoint::kFfnIn, s.cur, nullptr, nullptr, n,
+                       c.n_embd, st);
+    }
     if (!first.Ffn(il, n, error))
       return false;
     post_pending = true;
@@ -1631,6 +1725,10 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
   // Head: reduce the streams, norm, project.
   HY4_CHECK(boundary(w.hc_head_fn, w.hc_head_scale, w.hc_head_base, nullptr,
                      1.0f, w.output_norm, false));
+  if (batched && first.calib_tap_) {
+    first.calib_tap_(first.calib_user_, -1, CalibPoint::kHeadIn, s.cur,
+                     nullptr, nullptr, n, c.n_embd, st);
+  }
   for (const Rows& part : rows) {
     Session& se = *part.session;
     if (!se.tap_hidden_ || part.n == 0)
@@ -1823,6 +1921,8 @@ struct WeightRange {
 WeightRange DecodeWeights(const Tensor& w) {
   if (w.type == kTypeExl3)
     return {w.exl3.tiles, w.exl3.ExpertWords() * sizeof(std::uint32_t)};
+  if (w.type == kTypeHaloTq)
+    return {w.halotq.codes, w.halotq.ExpertWords() * sizeof(std::uint32_t)};
   if (!w.data || w.dims.size() < 2)
     return {};
   const std::uint64_t superblocks = w.dims[0] * w.dims[1] / 256;
@@ -1866,7 +1966,8 @@ bool Session::Attention(std::span<const Rows> parts, std::uint32_t il,
   Model::Scratch& s = *first.scratch_;
   hipStream_t st = m.stream_;
   const Exec ex{st, m.blas_, first.prompt_pass_, m.gemv_scratch_,
-                m.exl3_scratch_.xh ? &m.exl3_scratch_ : nullptr};
+                m.exl3_scratch_.xh ? &m.exl3_scratch_ : nullptr,
+                m.halotq_scratch_.xq ? &m.halotq_scratch_ : nullptr};
   const bool batched = n > Model::kVecMax || first.prompt_pass_;
   const std::uint32_t heads = c.n_head[il];
   const std::uint32_t dk = c.kv_lora + c.n_rot;
@@ -1902,6 +2003,11 @@ bool Session::Attention(std::span<const Rows> parts, std::uint32_t il,
   } else {
     HY4_CHECK(hy4_rms_norm_half(s.qr, l.q_a_norm.f32(), s.qr, s.qr_half, n,
                                 c.q_lora, c.q_lora, c.rms_eps, st));
+    if (first.calib_tap_) {
+      first.calib_tap_(first.calib_user_, static_cast<int>(il),
+                       CalibPoint::kWqAOut, s.qr, nullptr, nullptr, n,
+                       c.q_lora, st);
+    }
     if (!MatVec(l.wq_b, s.qr, s.q, heads * c.head_k, c.q_lora, n, ex, error,
                 qr_half))
       return false;
@@ -1943,13 +2049,18 @@ bool Session::Attention(std::span<const Rows> parts, std::uint32_t il,
       return false;
     if (l.wo.type != HY4_TYPE_Q8_0 && l.wo.type != HY4_TYPE_Q4_K &&
         l.wo.type != HY4_TYPE_Q5_K && l.wo.type != HY4_TYPE_Q6_K &&
-        l.wo.type != kTypeExl3)
-      return Fail(error, "hy4: wo must be Q8_0, Q4_K, Q5_K, Q6_K or EXL3");
+        l.wo.type != kTypeExl3 && l.wo.type != kTypeHaloTq)
+      return Fail(error, "hy4: wo must be Q8_0, Q4_K, Q5_K, Q6_K, EXL3 or HaloTQ");
     auto* attv_half = reinterpret_cast<std::uint16_t*>(s.attv);
     HY4_CHECK(hy4_f16_dense_gated(
         l.wv_b.type, l.wv_b.data, att_half, attv_half, c.head_v, n, c.kv_lora,
         heads, HY4_F16_X_HALF | HY4_F16_OUT_HALF, s.gate, st));
-    if (l.wo.type == kTypeExl3) {
+    if (first.calib_tap_) {
+      first.calib_tap_(first.calib_user_, static_cast<int>(il),
+                       CalibPoint::kWoInHalf, attv_half, nullptr, nullptr, n,
+                       heads * c.head_v, st);
+    }
+    if (l.wo.type == kTypeExl3 || l.wo.type == kTypeHaloTq) {
       if (!DenseF16(l.wo, attv_half, s.y, c.n_embd, heads * c.head_v, n,
                     HY4_F16_X_HALF, ex, error))
         return false;
@@ -2046,7 +2157,8 @@ bool Session::IndexerProject(std::span<const Rows> parts, std::uint32_t il,
   Model::Scratch& s = *first.scratch_;
   hipStream_t st = m.stream_;
   const Exec ex{st, m.blas_, first.prompt_pass_, m.gemv_scratch_,
-                m.exl3_scratch_.xh ? &m.exl3_scratch_ : nullptr};
+                m.exl3_scratch_.xh ? &m.exl3_scratch_ : nullptr,
+                m.halotq_scratch_.xq ? &m.halotq_scratch_ : nullptr};
   const std::uint32_t d = c.idx_dim;
   const float base = c.rope_base;  // indexer layers are the sparse ones
 
@@ -2153,13 +2265,14 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
   Model::Scratch& s = *scratch_;
   hipStream_t st = m.stream_;
   const Exec ex{st, m.blas_, prompt_pass_, m.gemv_scratch_,
-                m.exl3_scratch_.xh ? &m.exl3_scratch_ : nullptr};
+                m.exl3_scratch_.xh ? &m.exl3_scratch_ : nullptr,
+                m.halotq_scratch_.xq ? &m.halotq_scratch_ : nullptr};
   const bool batched = n > Model::kVecMax || prompt_pass_;
   const std::uint16_t* cur_half = batched ? s.cur_half : nullptr;
   const auto f16_quant = [](const Tensor& w, std::uint32_t m, std::uint32_t k) {
     return (w.type == HY4_TYPE_Q8_0 || w.type == HY4_TYPE_Q4_K ||
             w.type == HY4_TYPE_Q5_K || w.type == HY4_TYPE_Q6_K ||
-            w.type == kTypeExl3) &&
+            w.type == kTypeExl3 || w.type == kTypeHaloTq) &&
            k % 256 == 0 && m % 16 == 0 && w.dims.size() >= 2 &&
            w.dims[0] == k && w.dims[1] == m;
   };
@@ -2173,6 +2286,10 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
       auto* ffn_half = reinterpret_cast<std::uint16_t*>(s.ffn_c);
       HY4_CHECK(
           hy4_swiglu_half(s.ffn_a, s.ffn_b, nullptr, ffn_half, n, f, 0.0f, st));
+      if (calib_tap_) {
+        calib_tap_(calib_user_, static_cast<int>(il), CalibPoint::kL0DownHalf,
+                   ffn_half, nullptr, nullptr, n, f, st);
+      }
       if (!DenseF16(l.ffn_down, ffn_half, s.y, c.n_embd, f, n, HY4_F16_X_HALF,
                     ex, error))
         return false;
@@ -2205,11 +2322,13 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
   // concurrently on side_stream_ using slices of s.ffn_b while the routed
   // pipeline runs on st.
   const bool overlap_shared =
-      batched && m.side_stream_ != nullptr && used >= 3 &&
-      f16_quant(l.gate_shexp, f, c.n_embd) &&
+      batched && calib_tap_ == nullptr && m.side_stream_ != nullptr &&
+      used >= 3 && f16_quant(l.gate_shexp, f, c.n_embd) &&
       f16_quant(l.up_shexp, f, c.n_embd) &&
       f16_quant(l.down_shexp, c.n_embd, f) && l.gate_shexp.type != kTypeExl3 &&
-      l.up_shexp.type != kTypeExl3 && l.down_shexp.type != kTypeExl3;
+      l.up_shexp.type != kTypeExl3 && l.down_shexp.type != kTypeExl3 &&
+      l.gate_shexp.type != kTypeHaloTq && l.up_shexp.type != kTypeHaloTq &&
+      l.down_shexp.type != kTypeHaloTq;
   struct SideGuard {
     hipStream_t stream{nullptr};
     bool active{false};
@@ -2244,9 +2363,27 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
     auto* ffn_half = reinterpret_cast<std::uint16_t*>(s.ffn_c);
     HY4_CHECK(
         hy4_swiglu_half(s.ffn_a, s.ffn_b, nullptr, ffn_half, n, f, 0.0f, st));
+    if (calib_tap_) {
+      calib_tap_(calib_user_, static_cast<int>(il), CalibPoint::kShexpDownHalf,
+                 ffn_half, nullptr, nullptr, n, f, st);
+    }
     if (!DenseF16(l.down_shexp, ffn_half, s.shared, c.n_embd, f, n,
                   HY4_F16_X_HALF, ex, error))
       return false;
+  } else if (!batched && l.gate_shexp.type == kTypeHaloTq &&
+             l.up_shexp.type == kTypeHaloTq && l.down_shexp.type == kTypeHaloTq &&
+             ex.halotq_scratch) {
+    if (!MatVecPair(l.gate_shexp, s.ffn_a, f, l.up_shexp, s.ffn_b, f, s.cur,
+                    c.n_embd, n, ex, error, cur_half))
+      return false;
+    if (!halotq::rocm::HaloTqSwigluQuantizeInput(s.ffn_a, s.ffn_b, nullptr,
+                                                 0.0F, n, f, *ex.halotq_scratch,
+                                                 st) ||
+        !halotq::rocm::HaloTqDense(l.down_shexp.halotq, nullptr, nullptr,
+                                   s.shared, nullptr, n, false,
+                                   *ex.halotq_scratch, st, nullptr, nullptr,
+                                   /*input_ready=*/true))
+      return Fail(error, "hy4: HaloTQ shared down failed");
   } else if (!batched && l.gate_shexp.type == kTypeExl3 &&
              l.up_shexp.type == kTypeExl3 && l.down_shexp.type == kTypeExl3 &&
              ex.exl3_scratch) {
@@ -2282,6 +2419,10 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
     if (!DenseF16(l.routed_down, cur_half, latent, c.n_latent, c.n_embd, n,
                   HY4_F16_X_HALF | HY4_F16_OUT_HALF, ex, error))
       return false;
+    if (calib_tap_) {
+      calib_tap_(calib_user_, static_cast<int>(il), CalibPoint::kMoeLatent,
+                 latent, s.ids, s.route_w, n, c.n_latent, st);
+    }
     const std::uint32_t slots = n * used;
     std::int32_t* d_rows = s.route_plan;
     std::int32_t* d_bounds = d_rows + slots;
@@ -2290,7 +2431,18 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
     HY4_CHECK(hy4_f16_routed_plan_gpu(s.ids, slots, c.n_expert, d_rows,
                                       d_bounds, d_tiles, max_tiles, st));
     auto* mid = reinterpret_cast<std::uint16_t*>(s.ffn_c);
-    if (l.gate_exps.type == kTypeExl3 || l.up_exps.type == kTypeExl3) {
+    if (l.gate_exps.type == kTypeHaloTq || l.up_exps.type == kTypeHaloTq) {
+      if (!ex.halotq_scratch || l.gate_exps.type != kTypeHaloTq ||
+          l.up_exps.type != kTypeHaloTq || l.down_exps.type != kTypeHaloTq)
+        return Fail(error,
+                    "hy4: HaloTQ routed prefill requires HaloTQ gate/up/down");
+      if (!halotq::rocm::HaloTqMoePrefill(
+              l.gate_exps.halotq, l.up_exps.halotq, l.down_exps.halotq,
+              reinterpret_cast<const __half*>(latent), d_rows, d_bounds,
+              d_tiles, max_tiles, s.route_w, c.swiglu_clamp[il], n, used,
+              s.ffn_a, s.ffn_b, s.ffn_a, *ex.halotq_scratch, st))
+        return Fail(error, "hy4: HaloTQ routed prefill failed");
+    } else if (l.gate_exps.type == kTypeExl3 || l.up_exps.type == kTypeExl3) {
       if (!ex.exl3_scratch || l.gate_exps.type != kTypeExl3 ||
           l.up_exps.type != kTypeExl3 || l.down_exps.type != kTypeExl3)
         return Fail(
@@ -2340,6 +2492,10 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
     if (f16_quant(l.routed_up, c.n_embd, c.n_latent)) {
       auto* moe_half = reinterpret_cast<std::uint16_t*>(s.moe);
       HY4_CHECK(hy4_sum_slots_half(s.ffn_a, moe_half, n, used, c.n_latent, st));
+      if (calib_tap_) {
+        calib_tap_(calib_user_, static_cast<int>(il), CalibPoint::kRoutedUpHalf,
+                   moe_half, nullptr, nullptr, n, c.n_latent, st);
+      }
       if (!DenseF16(l.routed_up, moe_half, s.y, c.n_embd, c.n_latent, n,
                     HY4_F16_X_HALF, ex, error))
         return false;
@@ -2365,6 +2521,20 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
       m.ReadAhead(kReadAheadQuery, next.wq_a, &next.wq_b);
     }
   };
+  if (l.gate_exps.type == kTypeHaloTq) {
+    if (!ex.halotq_scratch || l.up_exps.type != kTypeHaloTq ||
+        l.down_exps.type != kTypeHaloTq)
+      return Fail(error, "hy4: HaloTQ decode experts require HaloTQ gate/up/down");
+    if (!halotq::rocm::HaloTqMoeDecode(
+            l.gate_exps.halotq, l.up_exps.halotq, l.down_exps.halotq, s.latent,
+            s.ids, s.route_w, c.swiglu_clamp[il], n, used, s.ffn_a, s.ffn_b,
+            s.ffn_c, *ex.halotq_scratch, st))
+      return Fail(error, "hy4: HaloTQ routed decode failed");
+    read_next_layer();
+    HY4_CHECK(hy4_sum_slots(s.ffn_c, s.moe, n, used, c.n_latent, st));
+    return MatVecAdd(l.routed_up, s.moe, s.shared, s.y, c.n_embd, c.n_latent, n,
+                     ex, error);
+  }
   if (l.gate_exps.type == kTypeExl3) {
     if (!ex.exl3_scratch || l.up_exps.type != kTypeExl3 ||
         l.down_exps.type != kTypeExl3)

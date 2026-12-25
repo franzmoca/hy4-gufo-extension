@@ -66,6 +66,9 @@ std::unique_ptr<Model> Model::Load(const std::string& trunk_path,
                                    std::uint32_t max_context) {
   std::error_code ec;
   if (std::filesystem::is_directory(trunk_path, ec)) {
+    if (std::filesystem::exists(std::filesystem::path(trunk_path) / "halotq.json", ec)) {
+      return LoadHaloTq(trunk_path, error, max_context);
+    }
     return LoadExl3(trunk_path, error, max_context);
   }
   std::unique_ptr<Model> m(new Model());

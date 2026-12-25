@@ -66,6 +66,7 @@ gufo_extension_target(
   SOURCES
     runtime/hy4_engram.cpp
     runtime/hy4_exl3_loader.cpp
+    runtime/hy4_halotq_loader.cpp
     runtime/hy4_model.cpp
     runtime/hy4_dfly.cpp
     runtime/hy4_forward.cpp
@@ -86,6 +87,7 @@ if(TARGET gufo_hy4flash_hip)
   gufo_extension_hip_sources(gufo_hy4flash_hip
     SOURCES
       exl3/rocm/exl3.hip.cpp
+      halotq/rocm/halotq.hip.cpp
       kernels/rocm/hy4_f16_mm.hip.cpp
       kernels/rocm/hy4_gemv.hip.cpp
       kernels/rocm/hy4_kernels.hip.cpp
@@ -184,6 +186,8 @@ _hy4flash_test(exl3_format "cpu;exl3"
   LINK_LIBRARIES gufo_hy4flash gufo_ext_core)
 _hy4flash_test(exl3_pack "cpu;exl3;loader"
   LINK_LIBRARIES gufo_hy4flash gufo_ext_core)
+_hy4flash_test(halotq_ops "hip;gpu;gfx1151;halotq"
+  LINK_LIBRARIES gufo_hy4flash_hip gufo_hy4flash gufo_ext_hip)
 
 gufo_extension_target(
   NAME hy4flash_exl3_ops_test

@@ -103,6 +103,7 @@ struct Exec {
   bool prompt = false;  // a prompt pass: GEMMs at any token count
   void* gemv_scratch = nullptr;  // the stream's hy4_gemv scratch
   const exl3::rocm::Exl3Scratch* exl3_scratch = nullptr;
+  const halotq::rocm::HaloTqScratch* halotq_scratch = nullptr;
 };
 
 /// y[t] = W x[t] for any weight type the model uses (n tokens, W [m][k]):

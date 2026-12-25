@@ -150,6 +150,13 @@
         "hip"
       ],
       "role": "test"
+    },
+    "hy4flash_halotq_ops_test": {
+      "requires": [
+        "testing",
+        "hip"
+      ],
+      "role": "test"
     }
   },
   "licenses": [
