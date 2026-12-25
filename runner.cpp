@@ -1421,19 +1421,26 @@ std::shared_ptr<ext::TextModelRunner> CreateHy4TextRunner(const ext::TextRunnerO
     set_error("HTTP session count must be at least one");
     return nullptr;
   }
-  const bool is_exl3 = exl3::IsHy4FlashExl3Pack(options.model_path);
+  std::error_code htq_ec;
+  const bool is_halotq = std::filesystem::is_directory(options.model_path, htq_ec) &&
+                         std::filesystem::exists(
+                             std::filesystem::path(options.model_path) / "halotq.json",
+                             htq_ec);
+  const bool is_exl3 = !is_halotq && exl3::IsHy4FlashExl3Pack(options.model_path);
+  const bool is_dir_pack = is_halotq || is_exl3;
   std::shared_ptr<const core::GgufReader> reader = options.reader;
   std::string load_error;
   std::unique_ptr<Tokenizer> tokenizer;
   std::uint32_t max_context = options.max_context;
-  if (is_exl3) {
+  if (is_dir_pack) {
     tokenizer = Tokenizer::LoadFromDirectory(options.model_path, &load_error);
     if (!tokenizer) {
-      set_error("Hy4 EXL3 tokenizer: " + load_error);
+      set_error("Hy4 pack tokenizer: " + load_error);
       return nullptr;
     }
     if (max_context == 0) {
-      const std::uint64_t native = exl3::PackContextLength(options.model_path);
+      const std::uint64_t native =
+          is_exl3 ? exl3::PackContextLength(options.model_path) : 0;
       max_context = static_cast<std::uint32_t>(std::min<std::uint64_t>(
           native ? native : kDefaultContext, kDefaultContext));
     }
@@ -1492,8 +1499,8 @@ std::shared_ptr<ext::TextModelRunner> CreateHy4TextRunner(const ext::TextRunnerO
     std::error_code ec;
     std::vector<std::filesystem::path> found;
     const auto directory =
-        is_exl3 ? std::filesystem::path(options.model_path)
-                : std::filesystem::path(options.model_path).parent_path();
+        is_dir_pack ? std::filesystem::path(options.model_path)
+                    : std::filesystem::path(options.model_path).parent_path();
     for (const auto& entry : std::filesystem::directory_iterator(
              directory.empty() ? "." : directory, ec)) {
       const auto name = entry.path().filename().string();
@@ -1530,12 +1537,15 @@ std::shared_ptr<ext::TextModelRunner> CreateHy4TextRunner(const ext::TextRunnerO
   try {
     if (!options.disk_cache.directory.empty() && model_fingerprint.empty()) {
       model_fingerprint =
-          is_exl3 ? model->Exl3Identity() : core::GgufIdentityHex(*reader);
+          is_halotq ? std::string("halotq-hy4")
+                    : (is_exl3 ? model->Exl3Identity()
+                               : core::GgufIdentityHex(*reader));
     }
     const std::string name(
-        is_exl3 ? std::string("Hy4 Flash EXL3")
-                : std::string(reader->GetMetadataString("general.name")
-                                  .value_or("Hy4 Flash")));
+        is_halotq ? std::string("Hy4 Flash HaloTQ")
+                  : (is_exl3 ? std::string("Hy4 Flash EXL3")
+                             : std::string(reader->GetMetadataString("general.name")
+                                               .value_or("Hy4 Flash"))));
     server::Logger::Info("loader", "event=hy4_loaded resident_bytes=" + std::to_string(model->ResidentBytes()) +
                                        " context=" + std::to_string(max_context));
     return std::make_shared<Hy4TextRunner>(

@@ -18,7 +18,8 @@ bool ProbeHy4Flash(std::string_view model_root) {
     const std::filesystem::path path(model_root);
     std::error_code ec;
     if (std::filesystem::is_directory(path, ec)) {
-      return exl3::IsHy4FlashExl3Pack(path);
+      return std::filesystem::exists(path / "halotq.json", ec) ||
+             exl3::IsHy4FlashExl3Pack(path);
     }
     if (path.extension() != ".gguf" ||
         !std::filesystem::is_regular_file(path, ec)) {
