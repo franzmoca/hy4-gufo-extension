@@ -2,26 +2,23 @@
 //   - Reads halotq.json manifest (canonical GGUF tensor names)
 //   - Reads model config from config_gguf (header-only metadata)
 //   - Opens disk-backed FP8 Engram table from engram_gguf (zero resident RAM)
-//   - Uploads pre-packed run-group-contiguous .htq shards in parallel with zero repacking
-#include <fcntl.h>
+//   - Uploads pre-packed run-group-contiguous .htq shards via Gufo's O_DIRECT
+//     pinned async WeightUpload pipeline (zero repacking)
 #include <hip/hip_runtime.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #include <algorithm>
-#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <gufo/ext/experimental/managed_alloc.hpp>
+#include <gufo/ext/experimental/weight_upload.hpp>
 #include <gufo/ext/gguf_reader.hpp>
 #include <gufo/ext/json.hpp>
+#include <gufo/ext/platform/fs.hpp>
 #include <memory>
-#include <mutex>
 #include <sstream>
 #include <string>
-#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -40,18 +37,6 @@ constexpr std::string_view kEngramTable = "per_layer_token_embd.weight";
 bool Fail(std::string* error, const std::string& what) {
   if (error) *error = what;
   return false;
-}
-
-bool PreadAll(int fd, void* dst, std::size_t bytes, std::uint64_t offset) {
-  auto* p = static_cast<std::uint8_t*>(dst);
-  std::size_t done = 0;
-  while (done < bytes) {
-    const std::size_t chunk = std::min<std::size_t>(bytes - done, 64ULL << 20);
-    const ssize_t n = ::pread(fd, p + done, chunk, static_cast<off_t>(offset + done));
-    if (n <= 0) return false;
-    done += static_cast<std::size_t>(n);
-  }
-  return true;
 }
 
 struct TensorEntry {
@@ -73,13 +58,6 @@ struct TensorEntry {
   std::vector<std::uint64_t> dims;
   std::uint64_t offset = 0;
   std::uint64_t bytes = 0;
-};
-
-struct UploadJob {
-  std::string shard_path;
-  std::uint64_t file_offset = 0;
-  std::size_t bytes = 0;
-  void* dev_dst = nullptr;
 };
 
 }  // namespace
@@ -126,7 +104,8 @@ std::unique_ptr<Model> Model::LoadHaloTq(const std::string& dir_path,
   if (!ReadConfig(r, &m->config_, error)) return nullptr;
   const Config& c = m->config_;
 
-  // Open disk-backed FP8 Engram table (prefer explicit engram_gguf, else from config_gguf split).
+  // Open disk-backed FP8 Engram table (prefer explicit engram_gguf, else from
+  // config_gguf split).
   if (!c.engram_layers.empty()) {
     const core::GgufReader* er = &r;
     std::unique_ptr<core::GgufReader> extra_engram;
@@ -149,7 +128,8 @@ std::unique_ptr<Model> Model::LoadHaloTq(const std::string& dir_path,
     } else if (etype == HY4_TYPE_Q5_0 && c.engram_dim % 32 == 0) {
       row_bytes = (c.engram_dim / 32) * 22;
     } else {
-      Fail(error, "hy4 halotq: unsupported Engram type " + std::to_string(etype));
+      Fail(error,
+           "hy4 halotq: unsupported Engram type " + std::to_string(etype));
       return nullptr;
     }
     const auto* data = static_cast<const std::uint8_t*>(t->data);
@@ -189,11 +169,17 @@ std::unique_ptr<Model> Model::LoadHaloTq(const std::string& dir_path,
 
   // Parse manifest tensor table & compute exact resident bytes.
   std::unordered_map<std::string, TensorEntry> table;
+  std::unordered_map<std::string, std::uint32_t> shard_index;
+  std::vector<std::string> shard_names;
   std::uint64_t total_bytes = 0;
   for (const auto& [name, val] : tensors_val->members()) {
     TensorEntry e;
     e.name = name;
     e.shard = val.member_str("shard");
+    if (shard_index.find(e.shard) == shard_index.end()) {
+      shard_index.emplace(e.shard, static_cast<std::uint32_t>(shard_names.size()));
+      shard_names.push_back(e.shard);
+    }
     const std::string kind = val.member_str("kind");
     if (kind == "halotq") {
       e.is_halotq = true;
@@ -219,15 +205,37 @@ std::unique_ptr<Model> Model::LoadHaloTq(const std::string& dir_path,
     table.emplace(name, std::move(e));
   }
 
+  // Open every .htq shard via ReadOnlyMappedFile and attach Gufo's O_DIRECT
+  // pinned async WeightUpload pipeline (same path as GGUF loading).
+  std::vector<platform::ReadOnlyMappedFile> mapped_shards;
+  std::vector<core::GgufMappedRegion> regions;
+  mapped_shards.reserve(shard_names.size());
+  regions.reserve(shard_names.size());
+  for (const std::string& sname : shard_names) {
+    const std::filesystem::path spath = dir / sname;
+    std::string map_err;
+    auto mapped = platform::ReadOnlyMappedFile::Open(spath, &map_err);
+    if (!mapped.valid()) {
+      Fail(error, "hy4 halotq: cannot map " + spath.string() + ": " + map_err);
+      return nullptr;
+    }
+    core::GgufMappedRegion reg;
+    reg.data = mapped.data();
+    reg.size = mapped.size();
+    reg.file_descriptor = mapped.PlatformHandle();
+    reg.source_path = spath;
+    mapped_shards.push_back(std::move(mapped));
+    regions.push_back(std::move(reg));
+  }
+
   gufo::hip::WeightAllocator alloc(total_bytes);
-  std::fprintf(stderr, "hy4 halotq: loading %.2f GiB from %s (%s)\n",
+  auto upload = gufo::hip::WeightUpload::Create(regions, error);
+  if (!upload) return nullptr;
+  std::fprintf(stderr, "hy4 halotq: uploading %.2f GiB from %s (%s)\n",
                total_bytes / 1073741824.0, dir_path.c_str(),
                alloc.placement() == gufo::hip::Placement::kMalloc
                    ? "device heap"
                    : "managed");
-
-  std::vector<UploadJob> jobs;
-  jobs.reserve(table.size() * 2);
 
   auto alloc_dev = [&](void** out, std::size_t bytes) -> bool {
     if (alloc.Allocate(out, std::max<std::size_t>(bytes, 64)) != hipSuccess)
@@ -244,7 +252,7 @@ std::unique_ptr<Model> Model::LoadHaloTq(const std::string& dir_path,
       return !required;
     }
     const TensorEntry& e = it->second;
-    const std::string spath = (dir / e.shard).string();
+    const std::uint32_t sidx = shard_index.at(e.shard);
     if (e.is_halotq) {
       if (!halotq::ValidMode(e.v, e.step_bits))
         return Fail(error, "hy4 halotq: invalid mode on " + name);
@@ -253,8 +261,9 @@ std::unique_ptr<Model> Model::LoadHaloTq(const std::string& dir_path,
       if (!alloc_dev(&d_codes, e.codes_bytes) ||
           !alloc_dev(&d_scales, e.scales_bytes))
         return false;
-      jobs.push_back({spath, e.codes_offset, e.codes_bytes, d_codes});
-      jobs.push_back({spath, e.scales_offset, e.scales_bytes, d_scales});
+      if (!upload->Copy(sidx, e.codes_offset, e.codes_bytes, d_codes, error) ||
+          !upload->Copy(sidx, e.scales_offset, e.scales_bytes, d_scales, error))
+        return false;
       out->type = kTypeHaloTq;
       out->data = nullptr;
       if (e.experts > 1) {
@@ -273,7 +282,7 @@ std::unique_ptr<Model> Model::LoadHaloTq(const std::string& dir_path,
     }
     void* dev = nullptr;
     if (!alloc_dev(&dev, e.bytes)) return false;
-    jobs.push_back({spath, e.offset, e.bytes, dev});
+    if (!upload->Copy(sidx, e.offset, e.bytes, dev, error)) return false;
     out->data = dev;
     out->type = e.ggml_type;
     out->dims = e.dims;
@@ -337,7 +346,8 @@ std::unique_ptr<Model> Model::LoadHaloTq(const std::string& dir_path,
            get(blk(i, "indexer_compressor_value.weight"), true, &l.idx_value) &&
            get(blk(i, "indexer_compressor_gate.weight"), true, &l.idx_gate) &&
            get(blk(i, "indexer_compressor_ape.weight"), true, &l.idx_ape) &&
-           get(blk(i, "indexer_compressor_norm.weight"), true, &l.idx_comp_norm) &&
+           get(blk(i, "indexer_compressor_norm.weight"), true,
+               &l.idx_comp_norm) &&
            get(blk(i, "indexer.attn_q_b.weight"), true, &l.idx_q_b) &&
            get(blk(i, "indexer.proj.weight"), true, &l.idx_proj);
     }
@@ -345,81 +355,19 @@ std::unique_ptr<Model> Model::LoadHaloTq(const std::string& dir_path,
       ok = get(blk(i, "engram_kv.weight"), true, &l.engram_kv) &&
            get(blk(i, "engram_kv_b.weight"), true, &l.engram_kv_b) &&
            get(blk(i, "engram_gate.weight"), true, &l.engram_gate) &&
-           get(blk(i, "engram_lookup_norm.weight"), true, &l.engram_lookup_norm) &&
+           get(blk(i, "engram_lookup_norm.weight"), true,
+               &l.engram_lookup_norm) &&
            get(blk(i, "engram_pre_gamma.weight"), true, &l.engram_pre_gamma) &&
            get(blk(i, "engram_hc_scale.weight"), true, &l.engram_hc_scale);
     }
   }
+
+  std::string finish_err;
+  const bool finished = upload->Finish(&finish_err);
+  upload.reset();
   if (!ok) return nullptr;
-
-  // Group jobs by shard file and execute parallel pread -> hipMemcpy across 8 I/O threads!
-  std::unordered_map<std::string, std::vector<UploadJob>> by_shard;
-  for (auto& j : jobs) by_shard[j.shard_path].push_back(std::move(j));
-  std::vector<std::string> shard_keys;
-  shard_keys.reserve(by_shard.size());
-  for (const auto& [k, _] : by_shard) shard_keys.push_back(k);
-  std::sort(shard_keys.begin(), shard_keys.end());
-
-  std::atomic<std::size_t> next_shard{0};
-  std::atomic<bool> failed{false};
-  std::mutex err_mu;
-  std::string upload_err;
-
-  const unsigned n_threads =
-      std::min<unsigned>(8U, std::max<unsigned>(1U, static_cast<unsigned>(shard_keys.size())));
-  const bool direct_host_write =
-      (alloc.placement() != gufo::hip::Placement::kMalloc);
-  std::vector<std::thread> workers;
-  workers.reserve(n_threads);
-  for (unsigned t = 0; t < n_threads; ++t) {
-    workers.emplace_back([&] {
-      std::vector<std::uint8_t> buf;
-      while (!failed.load(std::memory_order_relaxed)) {
-        const std::size_t idx = next_shard.fetch_add(1);
-        if (idx >= shard_keys.size()) break;
-        const std::string& spath = shard_keys[idx];
-        const int fd = ::open(spath.c_str(), O_RDONLY);
-        if (fd < 0) {
-          std::lock_guard<std::mutex> lk(err_mu);
-          upload_err = "hy4 halotq: failed to open " + spath;
-          failed.store(true);
-          break;
-        }
-        (void)posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
-        for (const auto& j : by_shard[spath]) {
-          if (failed.load(std::memory_order_relaxed)) break;
-          if (direct_host_write) {
-            if (!PreadAll(fd, j.dev_dst, j.bytes, j.file_offset)) {
-              std::lock_guard<std::mutex> lk(err_mu);
-              upload_err = "hy4 halotq: pread failed on " + spath;
-              failed.store(true);
-              break;
-            }
-          } else {
-            constexpr std::size_t kChunk = 32ULL << 20;
-            if (buf.size() < kChunk) buf.resize(kChunk);
-            std::size_t done = 0;
-            while (done < j.bytes) {
-              const std::size_t n = std::min(kChunk, j.bytes - done);
-              if (!PreadAll(fd, buf.data(), n, j.file_offset + done) ||
-                  hipMemcpy(static_cast<std::uint8_t*>(j.dev_dst) + done,
-                            buf.data(), n, hipMemcpyHostToDevice) != hipSuccess) {
-                std::lock_guard<std::mutex> lk(err_mu);
-                upload_err = "hy4 halotq: upload failed on " + spath;
-                failed.store(true);
-                break;
-              }
-              done += n;
-            }
-          }
-        }
-        ::close(fd);
-      }
-    });
-  }
-  for (auto& th : workers) th.join();
-  if (failed.load()) {
-    Fail(error, upload_err);
+  if (!finished) {
+    Fail(error, finish_err);
     return nullptr;
   }
 

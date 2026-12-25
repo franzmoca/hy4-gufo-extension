@@ -102,6 +102,7 @@ int main(int argc, char** argv) {
   }
   const std::vector<std::int32_t> prompt = ParseTokens(first_arg);
   int gen = 16;
+  int screen_gen = 0;
   std::uint32_t ctx = 8192;
   std::string logits_path;
   std::string hidden_prefix;
@@ -118,6 +119,7 @@ int main(int argc, char** argv) {
   for (int i = 3; i + 1 < argc; i += 2) {
     const std::string a = argv[i];
     if (a == "--gen") gen = std::atoi(argv[i + 1]);
+    else if (a == "--screen-gen") screen_gen = std::atoi(argv[i + 1]);
     else if (a == "--ctx") ctx = static_cast<std::uint32_t>(std::atoi(argv[i + 1]));
     else if (a == "--logits") logits_path = argv[i + 1];
     else if (a == "--hidden")
@@ -834,5 +836,22 @@ int main(int argc, char** argv) {
   for (const auto t : out) std::printf(" %d", t);
   std::printf("\n");
   if (gen > 0) std::printf("decode %d tokens in %.3f s (%.2f tok/s)\n", gen, Seconds(g0, g1), gen / Seconds(g0, g1));
+  if (screen_gen > 0) {
+    std::vector<std::int32_t> sout;
+    const auto s0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < screen_gen; ++i) {
+      sout.push_back(next);
+      const std::int32_t tok[1] = {next};
+      if (!session->Step(tok, &error)) {
+        std::fprintf(stderr, "screen-decode failed: %s\n", error.c_str());
+        return 1;
+      }
+      const auto am = session->LastArgmax();
+      next = am ? *am : Argmax(session->LastLogits().data(), vocab);
+    }
+    const auto s1 = std::chrono::steady_clock::now();
+    std::printf("screen-decode %d tokens in %.3f s (%.2f tok/s)\n", screen_gen,
+                Seconds(s0, s1), screen_gen / Seconds(s0, s1));
+  }
   return 0;
 }

@@ -90,8 +90,8 @@ void HostMatmulRef(const std::int8_t* xq, const float* xs,
 }
 
 void TestDenseMode(int v, int step_bits, rocm::HaloTqScratch& sc,
-                   hipStream_t st) {
-  constexpr std::uint32_t N = 512, K = 384;
+                   hipStream_t st, std::uint32_t N = 512,
+                   std::uint32_t K = 384) {
   const std::size_t words = halotq::ExpertCodeWords(v, step_bits, N, K);
   std::mt19937 rng(1000 + v * 37 + step_bits);
   std::vector<std::uint32_t> hCodes(words);
@@ -265,6 +265,21 @@ void TestMoeDecodeAndPrefill(rocm::HaloTqScratch& sc, hipStream_t st) {
               M_pre, E, used, max_diff);
   CHECK(max_diff < 1e-4, "MoE Decode vs Prefill diverged!");
 
+  // Verify batch n=4 vs n=1 invariance (bit-exact!).
+  CHECK(rocm::HaloTqMoeDecode(wg, wu, wd, dLat, dIds, dRw, 7.0F, 4, used, dFa,
+                              dFb, dOutPre, sc, st),
+        "HaloTqMoeDecode(n=4) failed");
+  CHECK_HIP(hipStreamSynchronize(st));
+  CHECK_HIP(hipMemcpy(yPre.data(), dOutPre,
+                      static_cast<std::size_t>(4 * used) * K * 4,
+                      hipMemcpyDeviceToHost));
+  double max_vdiff = 0.0;
+  for (std::size_t i = 0; i < static_cast<std::size_t>(4 * used) * K; ++i) {
+    max_vdiff = std::max(max_vdiff, static_cast<double>(std::fabs(yDec[i] - yPre[i])));
+  }
+  std::printf("  MoE Verify (n=4 vs n=1): max_diff=%.6g OK\n", max_vdiff);
+  CHECK(max_vdiff < 1e-6, "MoE Verify n=4 vs n=1 diverged!");
+
   CHECK_HIP(hipFree(dCg));
   CHECK_HIP(hipFree(dCu));
   CHECK_HIP(hipFree(dCd));
@@ -307,6 +322,7 @@ int main() {
   TestDenseMode(1, 3, sc, st);
   TestDenseMode(1, 4, sc, st);
   TestDenseMode(1, 5, sc, st);
+  TestDenseMode(1, 5, sc, st, 256, 1024);  // Exercises M=1 Split-K=4 path (wo shape)
   TestMoeDecodeAndPrefill(sc, st);
 
   CHECK_HIP(hipFree(sc.xq));

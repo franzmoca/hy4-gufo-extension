@@ -2440,7 +2440,7 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
               l.gate_exps.halotq, l.up_exps.halotq, l.down_exps.halotq,
               reinterpret_cast<const __half*>(latent), d_rows, d_bounds,
               d_tiles, max_tiles, s.route_w, c.swiglu_clamp[il], n, used,
-              s.ffn_a, s.ffn_b, s.ffn_a, *ex.halotq_scratch, st))
+              s.ffn_a, s.ffn_c, s.ffn_a, *ex.halotq_scratch, st))
         return Fail(error, "hy4: HaloTQ routed prefill failed");
     } else if (l.gate_exps.type == kTypeExl3 || l.up_exps.type == kTypeExl3) {
       if (!ex.exl3_scratch || l.gate_exps.type != kTypeExl3 ||
