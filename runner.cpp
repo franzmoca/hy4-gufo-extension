@@ -8,11 +8,13 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <gufo/ext/component_cache_resources.hpp>
 #include <gufo/ext/gguf_identity.hpp>
 #include <gufo/ext/host.hpp>
 #include <gufo/ext/host_budget.hpp>
 #include <gufo/ext/options.hpp>
+#include <gufo/ext/sha256.hpp>
 #include <gufo/ext/text.hpp>
 #include <limits>
 #include <memory>
@@ -1536,10 +1538,20 @@ std::shared_ptr<ext::TextModelRunner> CreateHy4TextRunner(const ext::TextRunnerO
   std::string model_fingerprint = options.disk_cache.model_artifact_fingerprint;
   try {
     if (!options.disk_cache.directory.empty() && model_fingerprint.empty()) {
-      model_fingerprint =
-          is_halotq ? std::string("halotq-hy4")
-                    : (is_exl3 ? model->Exl3Identity()
-                               : core::GgufIdentityHex(*reader));
+      if (is_halotq) {
+        std::ifstream mf(std::filesystem::path(options.model_path) / "halotq.json",
+                         std::ios::binary);
+        std::ostringstream ss;
+        ss << mf.rdbuf();
+        const std::string text = ss.str();
+        crypto::Sha256Hasher h;
+        h.Update({reinterpret_cast<const std::uint8_t*>(text.data()),
+                  text.size()});
+        model_fingerprint = h.FinishHex();
+      } else {
+        model_fingerprint = is_exl3 ? model->Exl3Identity()
+                                    : core::GgufIdentityHex(*reader);
+      }
     }
     const std::string name(
         is_halotq ? std::string("Hy4 Flash HaloTQ")
