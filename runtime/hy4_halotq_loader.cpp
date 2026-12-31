@@ -305,27 +305,14 @@ std::unique_ptr<Model> Model::LoadHaloTq(const std::string& dir_path,
         core::GgufReader::OpenMemory(engram.data(), engram.size(), error, opts);
     if (!er)
       return nullptr;
-    const auto* t = er->FindTensor(kEngramTable);
-    if (!t || t->dimensions.size() != 2 || t->dimensions[0] != c.engram_dim ||
-        !t->data) {
-      Fail(error, "hy4 halotq: missing per_layer_token_embd.weight");
+    std::uint32_t row_bytes = 0;
+    const auto* t = FindEngramTable(*er, c.engram_dim, &row_bytes, error);
+    if (!t)
       return nullptr;
-    }
     {
       crypto::Sha256Hasher hash;
       HashSample(hash, engram.data(), engram.size());
       engram_identity = hash.FinishHex();
-    }
-    const int etype = static_cast<int>(t->type);
-    std::uint32_t row_bytes = 0;
-    if (etype == HY4_TYPE_F8_E4M3) {
-      row_bytes = c.engram_dim;
-    } else if (etype == HY4_TYPE_Q5_0 && c.engram_dim % 32 == 0) {
-      row_bytes = (c.engram_dim / 32) * 22;
-    } else {
-      Fail(error,
-           "hy4 halotq: unsupported Engram type " + std::to_string(etype));
-      return nullptr;
     }
     const auto* data = static_cast<const std::uint8_t*>(t->data);
     const std::uint64_t engram_offset =
@@ -334,7 +321,7 @@ std::unique_ptr<Model> Model::LoadHaloTq(const std::string& dir_path,
       Fail(error, "hy4 halotq: truncated Engram table " + engram_path.string());
       return nullptr;
     }
-    m->engram_type_ = etype;
+    m->engram_type_ = static_cast<int>(t->type);
     m->engram_row_bytes_ = row_bytes;
     m->engram_reader_ =
         EngramReader::Open(engram.PlatformHandle(), engram_offset,

@@ -32,8 +32,16 @@ using Value = std::variant<std::uint32_t, float, bool, std::string,
                            std::vector<float>, std::vector<std::uint64_t>>;
 using Metadata = std::map<std::string, Value>;
 
-// A GGUF v3 image of these metadata entries, and no tensors.
-std::vector<std::uint8_t> Image(const Metadata& fields) {
+struct TensorSpec {
+  std::string name;
+  std::vector<std::uint64_t> dims;
+  std::uint32_t type;
+};
+constexpr std::size_t kTensorBytes = 4096;  // room for each tensor's data
+
+// A GGUF v3 image of these metadata entries and (zeroed) tensors.
+std::vector<std::uint8_t> Image(const Metadata& fields,
+                                const std::vector<TensorSpec>& tensors = {}) {
   std::vector<std::uint8_t> b;
   const auto pod = [&]<typename T>(T v) {
     const std::size_t at = b.size();
@@ -46,8 +54,7 @@ std::vector<std::uint8_t> Image(const Metadata& fields) {
   };
   pod(std::uint32_t{0x46554747});  // "GGUF"
   pod(std::uint32_t{3});
-  // No tensors: ReadConfig reads metadata only.
-  pod(std::uint64_t{0});
+  pod(static_cast<std::uint64_t>(tensors.size()));
   pod(static_cast<std::uint64_t>(fields.size()));
   for (const auto& [key, value] : fields) {
     text(key);
@@ -86,7 +93,17 @@ std::vector<std::uint8_t> Image(const Metadata& fields) {
         },
         value);
   }
-  b.resize((b.size() + 31) / 32 * 32);  // the data section's alignment
+  std::uint64_t offset = 0;
+  for (const auto& t : tensors) {
+    text(t.name);
+    pod(static_cast<std::uint32_t>(t.dims.size()));
+    for (const auto d : t.dims)
+      pod(d);
+    pod(t.type);
+    pod(offset);
+    offset += kTensorBytes;
+  }
+  b.resize((b.size() + 31) / 32 * 32 + offset);  // the data's alignment
   return b;
 }
 
@@ -284,6 +301,86 @@ void CheckEngramLayers() {
          "Engram modules of the backbone");
 }
 
+constexpr std::uint32_t kF32 = 0, kQ5_0 = 6, kQ8_0 = 8, kQ4_K = 12, kQ5_K = 13,
+                        kQ6_K = 14, kIQ4_NL = 20, kIQ3_S = 21, kIQ4_XS = 23,
+                        kE4M3 = 43;
+
+// The Engram table of a GGUF with one tensor: its row bytes, or the error.
+void CheckEngramTable() {
+  const auto find = [](const TensorSpec& t, std::uint32_t* row_bytes) {
+    const auto image = Image({}, {t});
+    std::string error;
+    const auto reader = GgufReader::OpenMemory(
+        image.data(), image.size(), &error, {.allow_unsized_tensors = true});
+    if (!reader)
+      return "fixture: " + error;
+    const auto* found = hy4::FindEngramTable(*reader, 96, row_bytes, &error);
+    return found ? std::string() : error;
+  };
+  const std::string name = "per_layer_token_embd.weight";
+  for (const auto& [type, bytes] :
+       {std::pair<std::uint32_t, std::uint32_t>{kE4M3, 96},
+        {kQ5_0, 66},
+        {kIQ4_NL, 54}}) {
+    // The Xylolabs converter pads its shapes to four dimensions.
+    for (const auto& dims : {std::vector<std::uint64_t>{96, 8},
+                             std::vector<std::uint64_t>{96, 8, 1, 1}}) {
+      std::uint32_t row_bytes = 0;
+      const auto error = find({name, dims, type}, &row_bytes);
+      Expect(error.empty() && row_bytes == bytes,
+             "Engram table of type " + std::to_string(type) + ", " +
+                 std::to_string(dims.size()) + " dimensions: " + error);
+    }
+  }
+  const auto rejects = [&](const TensorSpec& t, const std::string& why) {
+    std::uint32_t row_bytes = 0;
+    const auto error = find(t, &row_bytes);
+    Expect(error.find(why) != std::string::npos,
+           "Engram error '" + why + "', got '" + error + "'");
+  };
+  rejects({"other.weight", {96, 8}, kF32}, "is missing");
+  rejects({name, {64, 8}, kIQ4_NL}, "has shape [64, 8]");
+  rejects({name, {96, 4, 2}, kIQ4_NL}, "has shape [96, 4, 2]");
+  rejects({name, {96, 8}, kQ8_0}, "is Q8_0 (type 8)");
+}
+
+// The weights of one MoE layer: which types load, and that the error names
+// the tensor and its type.
+void CheckWeights() {
+  hy4::Config c;
+  c.n_layer = 2;
+  c.n_dense_lead = 1;
+  const auto check = [&](std::uint32_t gate, std::uint32_t up,
+                         std::uint32_t down, std::uint32_t attn,
+                         const std::string& why) {
+    const auto image =
+        Image({}, {{"token_embd.weight", {256, 1}, kQ8_0},
+                   {"blk.1.attn_norm.weight", {256}, kF32},
+                   {"blk.1.attn_q_a.weight", {256, 1}, attn},
+                   {"blk.1.ffn_gate_exps.weight", {256, 1, 2}, gate},
+                   {"blk.1.ffn_up_exps.weight", {256, 1, 2}, up},
+                   {"blk.1.ffn_down_exps.weight", {256, 1, 2}, down},
+                   // A draft layer stays on disk, whatever its type.
+                   {"blk.2.ffn_up_exps.weight", {256, 1, 2}, kIQ3_S}});
+    std::string error;
+    const auto reader =
+        GgufReader::OpenMemory(image.data(), image.size(), &error);
+    Expect(reader != nullptr, "weights fixture: " + error);
+    if (!reader)
+      return;
+    const bool ok = hy4::CheckWeightTypes(*reader, c, &error);
+    Expect(why.empty() ? ok : !ok && error.find(why) != std::string::npos,
+           "weight types, want '" + why + "', got '" + error + "'");
+  };
+  check(kQ4_K, kQ4_K, kQ6_K, kQ8_0, "");
+  check(kIQ4_XS, kIQ4_XS, kQ5_K, kQ8_0, "");
+  check(kQ5_K, kQ5_K, kIQ4_XS, kQ8_0, "");
+  check(kQ4_K, kQ6_K, kQ5_K, kQ8_0, "");
+  check(kIQ3_S, kIQ3_S, kQ5_K, kQ8_0, "blk.1.ffn_gate_exps.weight is IQ3_S");
+  check(kQ4_K, kQ4_K, kQ5_K, kIQ4_XS, "blk.1.attn_q_a.weight is IQ4_XS");
+  check(kIQ4_XS, kQ4_K, kQ5_K, kQ8_0, "blk.1 pairs IQ4_XS");
+}
+
 }  // namespace
 
 int main() {
@@ -291,6 +388,8 @@ int main() {
   CheckClampLengths();
   CheckBackboneTensors();
   CheckEngramLayers();
+  CheckEngramTable();
+  CheckWeights();
   if (g_failures) {
     std::fprintf(stderr, "%d failures\n", g_failures);
     return 1;

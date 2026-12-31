@@ -90,23 +90,14 @@ std::unique_ptr<Model> Model::Load(const std::string& trunk_path,
     return nullptr;
   }
 
+  if (!CheckWeightTypes(r, c, error))
+    return nullptr;
+
   if (!c.engram_layers.empty()) {
-    const auto* t = r.FindTensor(kEngramTable);
-    if (!t || t->dimensions.size() != 2 || t->dimensions[0] != c.engram_dim || !t->data) {
-      *error = "missing per_layer_token_embd.weight (the Engram shard)";
-      return nullptr;
-    }
-    const int etype = static_cast<int>(t->type);
     std::uint32_t row_bytes = 0;
-    if (etype == HY4_TYPE_F8_E4M3) {
-      row_bytes = c.engram_dim;
-    } else if (etype == HY4_TYPE_Q5_0 && c.engram_dim % 32 == 0) {
-      row_bytes = (c.engram_dim / 32) * 22;
-    } else {
-      *error = "hy4: unsupported per_layer_token_embd.weight type " +
-               std::to_string(etype);
+    const auto* t = FindEngramTable(r, c.engram_dim, &row_bytes, error);
+    if (!t)
       return nullptr;
-    }
     // Every hashed row must fall inside the table.
     std::uint64_t rows = 0;
     for (std::size_t i = 0; i < c.engram_primes.size(); ++i) {
@@ -130,7 +121,7 @@ std::unique_ptr<Model> Model::Load(const std::string& trunk_path,
       *error = "hy4: the Engram table's shard has no file to read";
       return nullptr;
     }
-    m->engram_type_ = etype;
+    m->engram_type_ = static_cast<int>(t->type);
     m->engram_row_bytes_ = row_bytes;
     m->engram_reader_ = EngramReader::Open(
         shard->file_descriptor,
