@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <gufo/ext/gguf_reader.hpp>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -88,6 +89,21 @@ struct Config {
 /// uploads. The draft layers' tensors (6.97 GiB of the Xylolabs trunk) are
 /// not: they would sit resident and never be read.
 [[nodiscard]] bool BackboneTensor(std::string_view name, const Config& c);
+
+/// Finds the Engram table in `r` and the bytes of one of its rows. Null, with
+/// `error` telling a missing table from one of another shape or type.
+[[nodiscard]] const core::GgufTensorInfo* FindEngramTable(
+    const core::GgufReader& r, std::uint32_t dim, std::uint32_t* row_bytes,
+    std::string* error);
+
+/// Whether the kernels read `type` for the backbone's weight `name`.
+[[nodiscard]] bool SupportedWeight(std::string_view name, core::GgmlType type);
+/// Whether one launch takes these gate and up experts together.
+[[nodiscard]] bool SupportedExpertPair(core::GgmlType gate, core::GgmlType up);
+/// Checks every backbone weight of a trunk before any is uploaded: an
+/// unsupported type would otherwise fail at the first prompt.
+[[nodiscard]] bool CheckWeightTypes(const core::GgufReader& r, const Config& c,
+                                    std::string* error);
 
 }  // namespace gufo::models::hy4_flash
 

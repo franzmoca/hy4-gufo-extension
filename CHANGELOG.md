@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **More GGUF quants:** the kernels for `IQ4_XS` experts and `IQ4_NL` Engram tables, which the Xylolabs Hy4.1 Flash GGUFs
+  use ([#16](https://github.com/franzmoca/hy4-gufo-extension/issues/16)).
+- **Loading errors:** a GGUF with a weight type the engine cannot run is refused before its weights are uploaded, naming the
+  tensor and its type. An Engram table of an unexpected shape or type is no longer reported as missing, and shapes padded
+  to four dimensions load on Gufo versions before 0.46 too.
+
 ## 0.7.0 (2026-12-30)
 
 - **HaloTQ:** a new [weight format](https://github.com/franzmoca/HaloTQ) made for Strix Halo. `gufo serve llm` loads a HaloTQ directory with its Engram GGUF,

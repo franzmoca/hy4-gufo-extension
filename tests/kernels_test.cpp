@@ -1793,16 +1793,19 @@ void TestAttnSoftmax() {
 
 }  // namespace
 
-// Random Q8_0, Q4_K or Q6_K rows as raw blocks, and their values from the
-// ggml reference dequantization (dequantize_row_q4_K / _q6_K).
+// Random quantized rows as raw blocks, and their values from the ggml
+// reference dequantization (dequantize_row_q4_K / _q6_K / _iq4_xs, ...).
 std::vector<uint8_t> RandomQuant(int type, std::size_t rows, std::size_t k) {
-  const std::size_t bytes = type == HY4_TYPE_Q5_0   ? 22
-                            : type == HY4_TYPE_Q8_0 ? 34
-                            : type == HY4_TYPE_Q4_K ? 144
-                            : type == HY4_TYPE_Q5_K ? 176
-                                                    : 210;
-  const std::size_t values =
-      (type == HY4_TYPE_Q5_0 || type == HY4_TYPE_Q8_0) ? 32 : 256;
+  const std::size_t bytes = type == HY4_TYPE_Q5_0     ? 22
+                            : type == HY4_TYPE_Q8_0   ? 34
+                            : type == HY4_TYPE_Q4_K   ? 144
+                            : type == HY4_TYPE_Q5_K   ? 176
+                            : type == HY4_TYPE_IQ4_NL ? 18
+                            : type == HY4_TYPE_IQ4_XS ? 136
+                                                      : 210;
+  const bool small =
+      type == HY4_TYPE_Q5_0 || type == HY4_TYPE_Q8_0 || type == HY4_TYPE_IQ4_NL;
+  const std::size_t values = small ? 32 : 256;
   std::uniform_int_distribution<int> byte(0, 255), s(1, 60);
   std::vector<uint8_t> v(rows * k / values * bytes);
   for (auto& b : v)
@@ -1814,11 +1817,13 @@ std::vector<uint8_t> RandomQuant(int type, std::size_t rows, std::size_t k) {
       std::memcpy(b + at, &h, 2);
     };
     // Weights of magnitude up to about 0.1, as in a trained model.
-    if (type == HY4_TYPE_Q5_0 || type == HY4_TYPE_Q8_0) {
+    if (small) {
       put(0, (float)s(g_rng) / 65536.0f);
     } else if (type == HY4_TYPE_Q4_K || type == HY4_TYPE_Q5_K) {
       put(0, (float)s(g_rng) / 262144.0f);
       put(2, (float)s(g_rng) / 262144.0f);
+    } else if (type == HY4_TYPE_IQ4_XS) {
+      put(0, (float)s(g_rng) / 4194304.0f);
     } else {
       put(208, (float)s(g_rng) / 4194304.0f);
     }
@@ -1828,6 +1833,30 @@ std::vector<uint8_t> RandomQuant(int type, std::size_t rows, std::size_t k) {
 
 std::vector<double> Dequant(int type, const std::vector<uint8_t>& v) {
   std::vector<double> y;
+  if (type == HY4_TYPE_IQ4_NL || type == HY4_TYPE_IQ4_XS) {
+    constexpr int kValues[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                                 1,    13,   25,  38,  53,  69,  89,  113};
+    const bool xs = type == HY4_TYPE_IQ4_XS;
+    for (std::size_t i = 0; i < v.size(); i += xs ? 136 : 18) {
+      const uint8_t* b = &v[i];
+      uint16_t dh, sh;
+      std::memcpy(&dh, b, 2);
+      std::memcpy(&sh, b + 2, 2);  // IQ4_XS: the scales' high bits
+      const uint8_t* q = b + (xs ? 8 : 2);
+      for (int ib = 0; ib < (xs ? 8 : 1); ++ib, q += 16) {
+        double d = HalfValue(dh);
+        if (xs)
+          d *= (((b[4 + ib / 2] >> 4 * (ib % 2)) & 0xf) |
+                (((sh >> 2 * ib) & 3) << 4)) -
+               32;
+        for (int j = 0; j < 16; ++j)
+          y.push_back(d * kValues[q[j] & 0xf]);
+        for (int j = 0; j < 16; ++j)
+          y.push_back(d * kValues[q[j] >> 4]);
+      }
+    }
+    return y;
+  }
   if (type == HY4_TYPE_Q5_0) {
     for (std::size_t i = 0; i < v.size(); i += 22) {
       const uint8_t* b = &v[i];
@@ -2073,7 +2102,8 @@ void TestBf16() {
 void TestExpertGemv() {
   const uint32_t m = 70, k = 512;
   std::mt19937 rng(17);
-  for (int type : {HY4_TYPE_Q8_0, HY4_TYPE_Q4_K, HY4_TYPE_Q5_K, HY4_TYPE_Q6_K})
+  for (int type : {HY4_TYPE_Q8_0, HY4_TYPE_Q4_K, HY4_TYPE_Q5_K, HY4_TYPE_Q6_K,
+                   HY4_TYPE_IQ4_XS})
     for (auto [n_exp, used] : {std::pair<uint32_t, uint32_t>{6, 3}, {24, 16}}) {
       const std::string name = "experts type " + std::to_string(type) +
                                " used " + std::to_string(used);
@@ -2431,7 +2461,10 @@ void TestF16Matmul() {
     (void)hipFree(y2);
   }
 
-  {  // Routed: gate/up (Q4_K) with SwiGLU, then down (Q6_K).
+  // Routed: gate/up with SwiGLU, then down.
+  for (const auto [pair_type, down_type] :
+       {std::pair<int, int>{HY4_TYPE_Q4_K, HY4_TYPE_Q6_K},
+        {HY4_TYPE_IQ4_XS, HY4_TYPE_IQ4_XS}}) {
     const uint32_t experts = 5, used = 2, n = 140, f = 256, lat = 256, out = 48;
     const uint32_t slots = n * used;
     std::vector<int32_t> ids(slots);
@@ -2442,13 +2475,13 @@ void TestF16Matmul() {
       ids[t * used + 1] = pick(g_rng);
     }
     const auto rw = Random(slots, 0.1f, 1.0f);
-    const auto wg = RandomQuant(HY4_TYPE_Q4_K, (std::size_t)experts * f, lat);
-    const auto wu = RandomQuant(HY4_TYPE_Q4_K, (std::size_t)experts * f, lat);
-    const auto wd = RandomQuant(HY4_TYPE_Q6_K, (std::size_t)experts * out, f);
+    const auto wg = RandomQuant(pair_type, (std::size_t)experts * f, lat);
+    const auto wu = RandomQuant(pair_type, (std::size_t)experts * f, lat);
+    const auto wd = RandomQuant(down_type, (std::size_t)experts * out, f);
     const auto x = Random((std::size_t)n * lat);
     const auto xr = half_round(x);
-    const auto g = Dequant(HY4_TYPE_Q4_K, wg), u = Dequant(HY4_TYPE_Q4_K, wu),
-               dn = Dequant(HY4_TYPE_Q6_K, wd);
+    const auto g = Dequant(pair_type, wg), u = Dequant(pair_type, wu),
+               dn = Dequant(down_type, wd);
     const float limit = 0.3f;  // clamps some gate and up sums
     std::vector<double> mid((std::size_t)slots * f);
     std::size_t clamped = 0;
@@ -2467,7 +2500,8 @@ void TestF16Matmul() {
         mid[(std::size_t)s * f + r] = a * Sigmoid(a) * b * rw[s];
       }
     Expect(clamped > 0 && clamped < mid.size() / 2,
-           "f16_routed clamp engaged " + std::to_string(clamped));
+           "f16_routed clamp engaged " + std::to_string(clamped) + " type " +
+               std::to_string(pair_type));
     std::vector<int32_t> rows(slots), bounds(experts + 1),
         tiles(slots / 128 + experts);
     const uint32_t n_tiles = hy4_f16_routed_plan(
@@ -2523,21 +2557,19 @@ void TestF16Matmul() {
     auto* drw = Device(rw);
     auto* dmid = Device(std::vector<uint16_t>((std::size_t)slots * f));
     float* dy = Device(std::vector<float>((std::size_t)slots * out));
-    Expect(
-        hy4_f16_routed(HY4_TYPE_Q4_K, dwg, dwu, (uint64_t)f * lat / 256 * 144,
-                       dx, used, dids, dbounds, dtiles, n_tiles, drw, limit,
-                       dmid, f, lat, nullptr) == 0,
-        "f16_routed gate/up status");
+    Expect(hy4_f16_routed(pair_type, dwg, dwu, wg.size() / experts, dx, used,
+                          dids, dbounds, dtiles, n_tiles, drw, limit, dmid, f,
+                          lat, nullptr) == 0,
+           "f16_routed gate/up status");
     const auto mh = Host(dmid, (std::size_t)slots * f);
     std::vector<float> got(mh.size());
     std::vector<double> mid_r(mh.size());
     for (std::size_t i = 0; i < mh.size(); ++i)
       got[i] = (float)(mid_r[i] = HalfValue(mh[i]));
     Near(got, mid, 4e-3, "f16_routed gate/up");
-    Expect(hy4_f16_routed(HY4_TYPE_Q6_K, dwd, nullptr,
-                          (uint64_t)out * f / 256 * 210, dmid, 1, dids, dbounds,
-                          dtiles, n_tiles, nullptr, 0.0f, dy, out, f,
-                          nullptr) == 0,
+    Expect(hy4_f16_routed(down_type, dwd, nullptr, wd.size() / experts, dmid, 1,
+                          dids, dbounds, dtiles, n_tiles, nullptr, 0.0f, dy,
+                          out, f, nullptr) == 0,
            "f16_routed down status");
     std::vector<double> want((std::size_t)slots * out);
     for (uint32_t s = 0; s < slots; ++s)
@@ -3380,27 +3412,32 @@ int main() {
   // Q5_0 Engram + Q5_0 indexer pair + mixed Q4_K/Q6_K & Q5_K routed experts.
   {
     const uint32_t n = 7, cols = 8, d = 96;
-    const auto q5_rows = RandomQuant(HY4_TYPE_Q5_0, n * cols, d);
-    const auto q5_dec = Dequant(HY4_TYPE_Q5_0, q5_rows);
-    const auto valid = Random(n * cols, 0.0f, 1.0f);
-    const auto norm_w = Random(cols * d, 0.5f, 1.5f);
-    float* out = Device(std::vector<float>(n * cols * d));
-    Expect(hy4_engram_rows_q5_0(Device(q5_rows), Device(valid), Device(norm_w),
-                                out, n, cols, d, 1e-6f, nullptr) == 0,
-           "engram_rows_q5_0 status");
-    std::vector<double> want(n * cols * d);
-    for (uint32_t t = 0; t < n; ++t)
-      for (uint32_t c = 0; c < cols; ++c) {
-        double ss = 0;
-        const std::size_t off = ((std::size_t)t * cols + c) * d;
-        for (uint32_t i = 0; i < d; ++i)
-          ss += q5_dec[off + i] * q5_dec[off + i];
-        const double s = 1.0 / std::sqrt(ss / d + 1e-6);
-        for (uint32_t i = 0; i < d; ++i)
-          want[off + i] =
-              q5_dec[off + i] * s * norm_w[c * d + i] * valid[t * cols + c];
-      }
-    Near(Host(out, n * cols * d), want, 2e-5, "engram_rows_q5_0");
+    for (int type : {HY4_TYPE_Q5_0, HY4_TYPE_IQ4_NL}) {
+      const auto rows = RandomQuant(type, n * cols, d);
+      const auto dec = Dequant(type, rows);
+      const auto valid = Random(n * cols, 0.0f, 1.0f);
+      const auto norm_w = Random(cols * d, 0.5f, 1.5f);
+      float* out = Device(std::vector<float>(n * cols * d));
+      const auto kernel =
+          type == HY4_TYPE_Q5_0 ? hy4_engram_rows_q5_0 : hy4_engram_rows_iq4_nl;
+      const std::string name = "engram_rows type " + std::to_string(type);
+      Expect(kernel(Device(rows), Device(valid), Device(norm_w), out, n, cols,
+                    d, 1e-6f, nullptr) == 0,
+             name + " status");
+      std::vector<double> want(n * cols * d);
+      for (uint32_t t = 0; t < n; ++t)
+        for (uint32_t c = 0; c < cols; ++c) {
+          double ss = 0;
+          const std::size_t off = ((std::size_t)t * cols + c) * d;
+          for (uint32_t i = 0; i < d; ++i)
+            ss += dec[off + i] * dec[off + i];
+          const double s = 1.0 / std::sqrt(ss / d + 1e-6);
+          for (uint32_t i = 0; i < d; ++i)
+            want[off + i] =
+                dec[off + i] * s * norm_w[c * d + i] * valid[t * cols + c];
+        }
+      Near(Host(out, n * cols * d), want, 2e-5, name);
+    }
 
     // Q5_0 grouped & pair strided (indexer 128x128).
     const uint32_t m = 128, k = 128;

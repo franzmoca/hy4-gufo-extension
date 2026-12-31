@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <type_traits>
 
+#include "kernels/rocm/hy4_iq4.hpp"
 #include "kernels/rocm/hy4_kernels.h"
 
 namespace {
@@ -245,6 +246,56 @@ struct Q6K {
     /* 1024 + q - 1056 = q - 32, exact in FP16. */
     const half2_t magic = {static_cast<_Float16>(-1056.0f),
                            static_cast<_Float16>(-1056.0f)};
+    uint32_t p[4];
+    magic8(b0, b1, p);
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+      out[i] = __builtin_bit_cast(
+          uint32_t, (__builtin_bit_cast(half2_t, p[i]) + magic) * scale);
+  }
+};
+
+/* IQ4_XS (136 bytes: d, 16 high scale bits, 4 bytes of low scale nibbles,
+ * qs[128]). A half-wave keeps the header and bytes 8 h .. 8 h + 7 of each
+ * sub-block's 16, whose low nibbles are part 0 and high nibbles part 1. */
+struct Iq4XsLane {
+  uint2 head;
+  uint2 qs[8];  // [j]
+};
+
+struct Iq4Xs {
+  static constexpr int kBlockBytes = 136;
+  static constexpr bool kWide = false;
+  using Lane = Iq4XsLane;
+  static __device__ __forceinline__ Lane load(const uint8_t* b, int h) {
+    Lane q;
+    q.head = *reinterpret_cast<const uint2*>(b);
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+      q.qs[j] = *reinterpret_cast<const uint2*>(b + 8 + 16 * j + 8 * h);
+    return q;
+  }
+  /* The scale of sub-block j in both halves. */
+  static __device__ __forceinline__ uint32_t affine(const Lane& q, int j) {
+    const uint32_t ls = ((q.head.y >> (4 * j)) & 0xfu) |
+                        (((q.head.x >> (16 + 2 * j)) & 3u) << 4);
+    const float d = static_cast<float>(__builtin_bit_cast(
+        _Float16, static_cast<uint16_t>(q.head.x & 0xffffu)));
+    const _Float16 s = static_cast<_Float16>(
+        d * static_cast<float>(static_cast<int>(ls) - 32));
+    return __builtin_bit_cast(uint32_t, half2_t{s, s});
+  }
+  static __device__ __forceinline__ void decode8(const Lane& q, int j, int part,
+                                                 uint32_t affine,
+                                                 uint32_t* out) {
+    const uint32_t b0 = hy4_iq4::Biased4((q.qs[j].x >> (4 * part)) &
+                                         0x0f0f0f0fu),
+                   b1 = hy4_iq4::Biased4((q.qs[j].y >> (4 * part)) &
+                                         0x0f0f0f0fu);
+    const half2_t scale = __builtin_bit_cast(half2_t, affine);
+    /* 1024 + (v + 128) - 1152 = v, exact in FP16. */
+    const half2_t magic = {static_cast<_Float16>(-1152.0f),
+                           static_cast<_Float16>(-1152.0f)};
     uint32_t p[4];
     magic8(b0, b1, p);
 #pragma unroll
@@ -1728,6 +1779,10 @@ int hy4_f16_routed_mixed(int type, const void* w, uint64_t expert_bytes,
         return routed_launch<Q6K, Q6K>(w, expert_bytes, w_up, up_expert_bytes,
                                        x, x_div, rows, bounds, tiles, n_tiles,
                                        route_w, limit, y, m, k, stream);
+      case HY4_TYPE_IQ4_XS:
+        return routed_launch<Iq4Xs, Iq4Xs>(
+            w, expert_bytes, w_up, up_expert_bytes, x, x_div, rows, bounds,
+            tiles, n_tiles, route_w, limit, y, m, k, stream);
       default:
         return 1;
     }

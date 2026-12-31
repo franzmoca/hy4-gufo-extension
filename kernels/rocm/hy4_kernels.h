@@ -23,6 +23,8 @@ enum {
   HY4_TYPE_Q4_K = 12,
   HY4_TYPE_Q5_K = 13,
   HY4_TYPE_Q6_K = 14,
+  HY4_TYPE_IQ4_NL = 20,
+  HY4_TYPE_IQ4_XS = 23,
   HY4_TYPE_BF16 = 30,
   HY4_TYPE_F8_E4M3 = 43,
 };
@@ -382,6 +384,13 @@ int hy4_engram_rows_q5_0(const uint8_t* rows, const float* valid,
                          uint32_t cols, uint32_t d, float eps,
                          hipStream_t stream);
 
+/* Same as hy4_engram_rows for IQ4_NL-quantized rows (d a multiple of 32,
+ * row_bytes = (d / 32) * 18). */
+int hy4_engram_rows_iq4_nl(const uint8_t* rows, const float* valid,
+                           const float* norm_w, float* out, uint32_t n,
+                           uint32_t cols, uint32_t d, float eps,
+                           hipStream_t stream);
+
 /// Same as hy4_engram_rows for pre-decoded FP32 rows (EXL3 n-gram tables).
 int hy4_engram_rows_f32(const float* rows, const float* valid,
                         const float* norm_w, float* out, uint32_t n,
@@ -583,7 +592,8 @@ int hy4_f16_dense_pair(int type, const void* w1, void* out1, uint32_t m1,
  * s / x_div (FP16 bits); expert e's matrices start e * expert_bytes into w
  * (and w_up). With w_up, y (FP16 bits) [s, r] = route_w[s] *
  * silu(min(gate, limit)) * clamp(up, +-limit) (no clamp for limit <= 0);
- * without it, y (FP32) [s, r] = (W x)[r]. Non-finite products read as 0. */
+ * without it, y (FP32) [s, r] = (W x)[r]. Non-finite products read as 0.
+ * Types: Q8_0, Q4_K, Q5_K, Q6_K and IQ4_XS. */
 int hy4_f16_routed(int type, const void* w, const void* w_up,
                    uint64_t expert_bytes, const void* x, uint32_t x_div,
                    const int32_t* rows, const int32_t* bounds,

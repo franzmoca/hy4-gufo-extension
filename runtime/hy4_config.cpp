@@ -253,6 +253,110 @@ bool BackboneTensor(std::string_view name, const Config& c) {
   return index < c.n_layer;
 }
 
+namespace {
+
+constexpr std::string_view kEngramTable = "per_layer_token_embd.weight";
+// FP8 E4M3 has no name in core.
+constexpr auto kFp8E4M3 = static_cast<core::GgmlType>(43);
+
+std::string TypeName(core::GgmlType type) {
+  return type == kFp8E4M3 ? std::string("F8_E4M3")
+                          : std::string(core::ToString(type)) + " (type " +
+                                std::to_string(static_cast<int>(type)) + ")";
+}
+
+}  // namespace
+
+const core::GgufTensorInfo* FindEngramTable(const core::GgufReader& r,
+                                            std::uint32_t dim,
+                                            std::uint32_t* row_bytes,
+                                            std::string* error) {
+  const auto fail = [&](const std::string& what) {
+    if (error)
+      *error = std::string(kEngramTable) + what;
+    return nullptr;
+  };
+  const auto* t = r.FindTensor(kEngramTable);
+  if (!t || !t->data)
+    return fail(" (the Engram shard) is missing");
+  // Some converters pad every shape to four dimensions with ones, which Gufo
+  // strips only since 0.46.
+  const auto& dims = t->dimensions;
+  if (dims.size() < 2 || dims[0] != dim ||
+      std::any_of(dims.begin() + 2, dims.end(),
+                  [](std::uint64_t d) { return d != 1; })) {
+    std::string shape;
+    for (const auto d : dims)
+      shape += (shape.empty() ? "" : ", ") + std::to_string(d);
+    return fail(" has shape [" + shape + "], expected [" + std::to_string(dim) +
+                ", rows]");
+  }
+  if (t->type == kFp8E4M3)
+    *row_bytes = dim;
+  else if (t->type == core::GgmlType::kQ5_0 && dim % 32 == 0)
+    *row_bytes = dim / 32 * 22;
+  else if (t->type == core::GgmlType::kIQ4_NL && dim % 32 == 0)
+    *row_bytes = dim / 32 * 18;
+  else
+    return fail(" is " + TypeName(t->type) +
+                "; supported: F8_E4M3, Q5_0, IQ4_NL");
+  return t;
+}
+
+bool SupportedWeight(std::string_view name, core::GgmlType type) {
+  using enum core::GgmlType;
+  if (name == "token_embd.weight")
+    return type == kQ8_0;
+  switch (type) {
+    case kQ8_0:
+    case kQ4_K:
+    case kQ5_K:
+    case kQ6_K:
+      return true;
+    case kIQ4_XS:
+      return name.ends_with("_exps.weight");
+    case kF32:
+    case kF16:
+    case kBF16:
+    case kQ5_0:
+      return !name.ends_with("_exps.weight");
+    default:
+      return false;
+  }
+}
+
+bool SupportedExpertPair(core::GgmlType gate, core::GgmlType up) {
+  using enum core::GgmlType;
+  return gate == up || (gate == kQ4_K && (up == kQ5_K || up == kQ6_K)) ||
+         (gate == kQ5_K && up == kQ6_K) || (gate == kQ6_K && up == kQ4_K);
+}
+
+bool CheckWeightTypes(const core::GgufReader& r, const Config& c,
+                      std::string* error) {
+  for (const auto& t : r.GetTensors()) {
+    if (t.name == kEngramTable || !t.name.ends_with(".weight") ||
+        !BackboneTensor(t.name, c) || SupportedWeight(t.name, t.type))
+      continue;
+    if (error)
+      *error = "hy4: " + std::string(t.name) + " is " + TypeName(t.type) +
+               ", which this engine cannot run";
+    return false;
+  }
+  for (std::uint32_t i = c.n_dense_lead; i < c.n_layer; ++i) {
+    const std::string blk = "blk." + std::to_string(i);
+    const auto* gate = r.FindTensor(blk + ".ffn_gate_exps.weight");
+    const auto* up = r.FindTensor(blk + ".ffn_up_exps.weight");
+    if (!gate || !up || SupportedExpertPair(gate->type, up->type))
+      continue;
+    if (error)
+      *error = "hy4: " + blk + " pairs " + TypeName(gate->type) +
+               " gate experts with " + TypeName(up->type) +
+               " up experts, which this engine cannot run";
+    return false;
+  }
+  return true;
+}
+
 bool ReadConfigFromExl3(const exl3::Pack& pack, Config* c, std::string* error) {
   const auto& root = pack.Config();
   if (root.member_str("model_type") != kArch) {
