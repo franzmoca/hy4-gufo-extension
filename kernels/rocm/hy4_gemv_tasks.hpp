@@ -9,6 +9,8 @@
 
 #include <cstdint>
 
+#include "hy4_iq4.hpp"
+
 namespace hy4_gemv_tasks {
 
 __device__ __forceinline__ float Half(const std::uint8_t* p) {
@@ -197,6 +199,36 @@ __device__ __forceinline__ void DecodeQ6K32(const std::uint8_t* block, int t,
 
 __device__ __forceinline__ int OffsetQ6K32(int t) {
   return 128 * (t >> 2) + 16 * ((t >> 1) & 1) + 64 * (t & 1);
+}
+
+/// IQ4_XS (136 bytes: d, 16 high scale bits, 4 bytes of low scale nibbles,
+/// qs[128]) in 8 tasks: task t is sub-block t, 32 consecutive values, its low
+/// nibbles first. A value is d * (scale - 32) * codebook[nibble].
+struct RawIq4Xs {
+  uint2 header;
+  uint4 q;
+};
+
+__device__ __forceinline__ RawIq4Xs LoadIq4Xs(const std::uint8_t* block,
+                                              int t) {
+  return {*reinterpret_cast<const uint2*>(block),
+          *reinterpret_cast<const uint4*>(block + 8 + 16 * t)};
+}
+
+__device__ __forceinline__ void DecodeIq4Xs(const RawIq4Xs& raw, int t,
+                                            float (&w)[32]) {
+  const std::uint32_t low = (raw.header.y >> (4 * t)) & 0xFU;
+  const std::uint32_t high = (raw.header.x >> (16 + 2 * t)) & 3U;
+  const float s = HalfBits(raw.header.x) *
+                  static_cast<float>(static_cast<int>(low | high << 4) - 32);
+  const std::uint32_t q[4] = {raw.q.x, raw.q.y, raw.q.z, raw.q.w};
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    DequantWord(hy4_iq4::Biased4(q[i] & 0x0F0F0F0FU), s, -128.0F * s,
+                w + 4 * i);
+    DequantWord(hy4_iq4::Biased4((q[i] >> 4) & 0x0F0F0F0FU), s, -128.0F * s,
+                w + 16 + 4 * i);
+  }
 }
 
 /// Q8_0 block (34 bytes, 2-byte aligned inside word-aligned rows): values

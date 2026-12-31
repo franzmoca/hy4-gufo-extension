@@ -8,11 +8,12 @@
 #include <hip/hip_runtime.h>
 
 #include <cfloat>
+#include <climits>
 #include <cmath>
 #include <cstdint>
-#include <climits>
 
 #include "hy4_gumbel.h"
+#include "hy4_iq4.hpp"
 
 namespace {
 
@@ -32,6 +33,12 @@ struct BlockQ5_0 {
   uint8_t qs[16];
 };
 static_assert(sizeof(BlockQ5_0) == 22, "Q5_0 block layout");
+
+struct BlockIQ4_NL {
+  __half d;
+  uint8_t qs[16];
+};
+static_assert(sizeof(BlockIQ4_NL) == 18, "IQ4_NL block layout");
 
 __device__ __forceinline__ uint32_t Q5_0Qh(const BlockQ5_0& blk) {
   return (uint32_t)blk.qh[0] | ((uint32_t)blk.qh[1] << 8) |
@@ -1977,6 +1984,34 @@ __global__ void EngramRowsQ5_0(const uint8_t* rows, const float* valid,
     const float ds = __half2float(blk.d);
     const uint32_t qh = Q5_0Qh(blk);
     v = DequantQ5_0(blk, qh, ds, threadIdx.x & 31u);
+    ss = v * v;
+  }
+  ss = BlockSum(ss, scratch);
+  const float scale = rsqrtf(ss / (float)d + eps);
+  if (threadIdx.x < d) {
+    out[((uint64_t)t * cols + c) * d + threadIdx.x] =
+        v * scale * norm_w[(uint64_t)c * d + threadIdx.x] *
+        valid[(uint64_t)t * cols + c];
+  }
+}
+
+__global__ void EngramRowsIq4Nl(const uint8_t* rows, const float* valid,
+                                const float* norm_w, float* out, uint32_t cols,
+                                uint32_t d, float eps) {
+  __shared__ float scratch[32];
+  const uint32_t t = blockIdx.y;
+  const uint32_t c = blockIdx.x;
+  const uint32_t nb = d / 32;
+  const BlockIQ4_NL* r = reinterpret_cast<const BlockIQ4_NL*>(rows) +
+                         ((uint64_t)t * cols + c) * nb;
+  float v = 0.0f;
+  float ss = 0.0f;
+  if (threadIdx.x < d) {
+    // Low nibbles are values 0 .. 15 of the block, high nibbles 16 .. 31.
+    const BlockIQ4_NL& blk = r[threadIdx.x >> 5];
+    const uint32_t i = threadIdx.x & 31u;
+    const uint32_t q = (blk.qs[i & 15u] >> (i >= 16 ? 4 : 0)) & 15u;
+    v = __half2float(blk.d) * (float)((int)(hy4_iq4::Biased4(q) & 0xffu) - 128);
     ss = v * v;
   }
   ss = BlockSum(ss, scratch);
@@ -4672,6 +4707,19 @@ int hy4_engram_rows_q5_0(const uint8_t* rows, const float* valid,
     return 1;
   EngramRowsQ5_0<<<dim3(cols, n), 128, 0, stream>>>(rows, valid, norm_w, out,
                                                     cols, d, eps);
+  return Status();
+}
+
+int hy4_engram_rows_iq4_nl(const uint8_t* rows, const float* valid,
+                           const float* norm_w, float* out, uint32_t n,
+                           uint32_t cols, uint32_t d, float eps,
+                           hipStream_t stream) {
+  if (n == 0)
+    return 0;
+  if (d > 128 || d % 32 != 0)
+    return 1;
+  EngramRowsIq4Nl<<<dim3(cols, n), 128, 0, stream>>>(rows, valid, norm_w, out,
+                                                     cols, d, eps);
   return Status();
 }
 

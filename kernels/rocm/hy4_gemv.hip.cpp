@@ -107,6 +107,24 @@ struct Format<14> {  // Q6_K
     return Accumulate<16>(acc, w + 16, xv + 32);
   }
 };
+template<>
+struct Format<23> {  // IQ4_XS, routed experts only
+  static constexpr int kBlockBytes = 136;
+  static constexpr int kTasks = 8;
+  using SplitRaw = RawIq4Xs;
+  static __device__ __forceinline__ SplitRaw LoadSplit(const uint8_t* b,
+                                                       int t) {
+    return LoadIq4Xs(b, t);
+  }
+  static __device__ __forceinline__ void DecodeSplit(const SplitRaw& r, int t,
+                                                     float (&w)[32]) {
+    DecodeIq4Xs(r, t, w);
+  }
+  static __device__ __forceinline__ float Dot(float acc, const float (&w)[32],
+                                              int t, const float* x) {
+    return Accumulate<32>(acc, w, x + 32 * t);
+  }
+};
 struct RawQ8_0 {
   uint32_t r[9];
 };
@@ -1167,6 +1185,11 @@ extern "C" int hy4_gemv_experts_mixed(
         break;
       case HY4_TYPE_Q6_K:
         dispatch_experts<14, 14>(w, expert_bytes, w_up, up_expert_bytes, limit,
+                                 x, slots_per_x, ids, plan, route_w, y, m, k,
+                                 n_slots, max_cols, stream);
+        break;
+      case HY4_TYPE_IQ4_XS:
+        dispatch_experts<23, 23>(w, expert_bytes, w_up, up_expert_bytes, limit,
                                  x, slots_per_x, ids, plan, route_w, y, m, k,
                                  n_slots, max_cols, stream);
         break;

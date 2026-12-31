@@ -71,10 +71,11 @@ bool HostAlloc(T** p, std::size_t count, std::vector<void*>* owned) {
 
 // Bytes of one expert's [dims[1]][dims[0]] matrix of a 3-D expert tensor.
 std::uint64_t ExpertBytes(const Tensor& w) {
-  const std::uint64_t block = w.type == HY4_TYPE_Q8_0   ? 34
-                              : w.type == HY4_TYPE_Q4_K ? 144
-                              : w.type == HY4_TYPE_Q5_K ? 176
-                                                        : 210;
+  const std::uint64_t block = w.type == HY4_TYPE_Q8_0     ? 34
+                              : w.type == HY4_TYPE_Q4_K   ? 144
+                              : w.type == HY4_TYPE_Q5_K   ? 176
+                              : w.type == HY4_TYPE_IQ4_XS ? 136
+                                                          : 210;
   const std::uint64_t values = w.type == HY4_TYPE_Q8_0 ? 32 : 256;
   return w.dims[0] * w.dims[1] / values * block;
 }
@@ -1660,6 +1661,13 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
             s.engram_valid + std::size_t(e) * n * cols,
             l.engram_lookup_norm.f32(), s.engram_normed, n, cols, c.engram_dim,
             kEngramEps, st));
+      } else if (m.engram_type_ == HY4_TYPE_IQ4_NL) {
+        const std::size_t row_stride = std::size_t(cols) * m.engram_row_bytes_;
+        HY4_CHECK(hy4_engram_rows_iq4_nl(
+            s.engram_rows + std::size_t(e) * n * row_stride,
+            s.engram_valid + std::size_t(e) * n * cols,
+            l.engram_lookup_norm.f32(), s.engram_normed, n, cols, c.engram_dim,
+            kEngramEps, st));
       } else {
         HY4_CHECK(hy4_engram_rows(s.engram_rows + std::size_t(e) * n * width,
                                   s.engram_valid + std::size_t(e) * n * cols,
@@ -2632,7 +2640,8 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
   // bits of one-token decoding.
   const auto fp32_type = [](int type) {
     return type == HY4_TYPE_Q8_0 || type == HY4_TYPE_Q4_K ||
-           type == HY4_TYPE_Q5_K || type == HY4_TYPE_Q6_K;
+           type == HY4_TYPE_Q5_K || type == HY4_TYPE_Q6_K ||
+           type == HY4_TYPE_IQ4_XS;
   };
   if (fp32_type(l.gate_exps.type) && fp32_type(l.up_exps.type) &&
       fp32_type(l.down_exps.type) && c.n_latent % 256 == 0 && f % 256 == 0) {
