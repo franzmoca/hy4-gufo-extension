@@ -586,8 +586,13 @@ __global__ void __launch_bounds__(kThreads)
         z_nom += __expf((a[valid].score - mx) * inv_t);
         ++valid;
       }
-      const uint32_t floor_k =
-          (uint32_t)min_keep < valid ? (uint32_t)min_keep : valid;
+      const uint32_t floor_k = (uint32_t)min_keep;
+      // A sparse mask can leave several allowed rows behind two nominees
+      // in one shard. Without enough nominees, score every allowed row.
+      if (valid < floor_k) {
+        s->filter_threshold = -INFINITY;
+        return;
+      }
       const float target = top_p * z_nom;
       float cum = 0.0f;
       uint32_t k_nom = 0;
@@ -709,14 +714,15 @@ __global__ void __launch_bounds__(kThreads)
 // Single block: adaptively sorts surviving candidates, applies
 // top_k -> top_p -> min_p in Gufo's order (with exact top_p tail certification
 // when track_tail == 1), and draws via Gumbel-max for `seed`.
-__global__ void __launch_bounds__(kThreads)
-    FilterFinishKernel(float temperature, int32_t top_k, float top_p,
-                       float min_p, int32_t min_keep, int track_tail,
-                       uint64_t seed, const Scratch* __restrict__ s,
-                       int32_t* __restrict__ out) {
+__global__ void __launch_bounds__(kThreads) FilterFinishKernel(
+    float temperature, int32_t top_k, float top_p, float min_p,
+    int32_t min_keep, int track_tail, uint64_t seed, uint32_t rows,
+    const float* __restrict__ bounds, const uint32_t* __restrict__ mask,
+    const Scratch* __restrict__ s, int32_t* __restrict__ out) {
   __shared__ Shard a[kMaxFilterCand];
   __shared__ Shard pick[kThreads];
   __shared__ uint32_t s_keep;
+  __shared__ bool s_check_tail;
   const uint32_t n = s->filter_count;
   if (n == 0 || n > kMaxFilterCand) {
     if (threadIdx.x == 0)
@@ -740,6 +746,7 @@ __global__ void __launch_bounds__(kThreads)
     BitonicSort<kMaxFilterCand>(a);
 
   if (threadIdx.x == 0) {
+    s_check_tail = false;
     const uint32_t min_k = min_keep > 1 ? (uint32_t)min_keep : 1u;
     uint32_t keep = n;
     const uint32_t floor_k = min_k < keep ? min_k : keep;
@@ -782,7 +789,9 @@ __global__ void __launch_bounds__(kThreads)
             k_min = n + 1u;
           if (k_max == 0)
             k_max = n + 1u;
-          uint32_t mp_cap = n;
+          // Only a certified min_p cutoff may cap an unreached top_p
+          // boundary (n + 1) at a known candidate.
+          uint32_t mp_cap = n + 1u;
           bool mp_applied = false;
           if (min_p > 0.0f) {
             const double mp_cut = mx + (double)temperature * log((double)min_p);
@@ -798,8 +807,12 @@ __global__ void __launch_bounds__(kThreads)
           }
           const uint32_t keep_lo = k_min < mp_cap ? k_min : mp_cap;
           const uint32_t keep_hi = k_max < mp_cap ? k_max : mp_cap;
-          if (keep_lo != keep_hi || keep_hi == 0 || keep_hi > n ||
-              (double)a[keep_hi - 1u].score < thr) {
+          if (keep_lo >= n && keep_hi > n) {
+            // All n candidates survive, but the nucleus may extend beyond
+            // them. Certify the winner instead of guessing its size.
+            s_check_tail = true;
+          } else if (keep_lo != keep_hi || keep_hi == 0 ||
+                     (double)a[keep_hi - 1u].score < thr) {
             ok = false;
           } else {
             keep = keep_lo;
@@ -868,8 +881,27 @@ __global__ void __launch_bounds__(kThreads)
   }
   pick[threadIdx.x] = mine;
   Tournament(pick);
+  int32_t winner = pick[0].row;
+  if (s_check_tail) {
+    // Every missing logit is below the screen cutoff and at most its
+    // sketch bound. Apply the same noise as the draw, allowing for rounding.
+    const float top = pick[0].score;
+    const float limit = top - 1e-5f * (1.0f + fabsf(top));
+    bool uncertain = false;
+    for (uint32_t i = threadIdx.x; i < rows; i += kThreads) {
+      if (!Allowed(mask, i))
+        continue;
+      const float upper = fminf(bounds[i], s->filter_threshold);
+      if (upper + temperature * Hy4Gumbel(seed, i) >= limit) {
+        uncertain = true;
+        break;
+      }
+    }
+    if (__syncthreads_or(uncertain))
+      winner = -1;
+  }
   if (threadIdx.x == 0)
-    *out = pick[0].row;
+    *out = winner;
 }
 
 int Status() {
@@ -996,7 +1028,7 @@ int hy4_head_sample_filtered(const uint16_t* w, uint32_t rows, const float* x,
       w, x, rows, row_idx, mask, track_tail, temperature, s);
   FilterFinishKernel<<<1, kThreads, 0, stream>>>(
       temperature, by_top_k ? top_k : 0, top_p, min_p, eff_keep, track_tail,
-      seed, s, out);
+      seed, rows, Bounds(s) + (uint64_t)row_idx * rows, mask, s, out);
   return Status();
 }
 

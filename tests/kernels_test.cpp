@@ -3181,6 +3181,51 @@ void TestHeadScreen() {
          "head sketch refuses infinite weights");
 }
 
+void TestScreenedTopPTail() {
+  // Three allowed rows in one shard. The two nominees score 0 but have
+  // loose bounds (64 in an inactive column); the third scores -14, just
+  // below the screen's cutoff for p near 1. Its mass is still needed.
+  constexpr uint32_t rows = 320, k = HY4_HEAD_SCREEN_COLS;
+  std::vector<uint16_t> w(rows * k);
+  w[49 * k + 1] = w[177 * k + 1] = 0x4280;  // BF16 64
+  w[305 * k] = 0xc160;                      // BF16 -14
+  std::vector<float> x(k);
+  x[0] = 1.0f;
+  std::vector<uint32_t> mask(rows / 32);
+  for (uint32_t row : {49u, 177u, 305u})
+    mask[row / 32] |= 1u << (row % 32);
+  auto* dw = Device(w);
+  auto* dx = Device(x);
+  auto* dm = Device(mask);
+  auto* out = Device(std::vector<int32_t>(1));
+  auto* sketch = Device(std::vector<uint8_t>(hy4_head_sketch_bytes(rows)));
+  auto* scratch =
+      Device(std::vector<uint8_t>(hy4_head_screen_scratch_bytes(rows)));
+  Expect(hy4_head_sketch(dw, rows, sketch, nullptr) == 0 &&
+             hy4_head_screen(sketch, rows, dx, 1, scratch, nullptr) == 0,
+         "screen top-p tail");
+
+  // With the default seed the Gumbel scores are 0.374, 0.112 and 1.006.
+  const auto draw = [&](float p, float min_p, int32_t min_keep,
+                        uint64_t seed = 0x3f7b500000000000ull) {
+    Expect(hy4_head_sample_filtered(dw, rows, dx, 0, dm, 1.0f, 0, p, min_p,
+                                    min_keep, seed, scratch, out, nullptr) == 0,
+           "draw top-p tail");
+    return Host(out, 1)[0];
+  };
+  constexpr float p = 0.9999999f;  // Greater than 2 / (2 + exp(-14)).
+  for (float min_p : {0.0f, 1e-7f}) {
+    const int32_t got = draw(p, min_p, 1);
+    Expect(got == -1 || got == 305, "top-p needs the tail or a host draw");
+  }
+  Expect(draw(p, 0.05f, 1) == 49, "min-p certifies the two nominees");
+  // Same nucleus, different noise: even the third row's upper bound loses.
+  Expect(draw(p, 0.0f, 1, 0x3fe0000000000000ull) == 49,
+         "screened winner beats the entire tail");
+  const int32_t kept = draw(0.9f, 0.05f, 3);
+  Expect(kept == -1 || kept == 305, "min-keep needs the third allowed row");
+}
+
 void TestDecodeFusions() {
   // 1. hy4_rms_norm_add == hy4_rms_norm + hy4_add
   const uint32_t rows = 5, dim = 256;
@@ -3360,6 +3405,7 @@ int main() {
   TestArgmax();
   TestSampleAndArgmaxBatch();
   TestHeadScreen();
+  TestScreenedTopPTail();
   TestDecodeFusions();
   TestQuantizeHalf();
   TestQuantizeBf16();
