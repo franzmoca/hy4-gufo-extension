@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cstring>
 #include <system_error>
 #include <unordered_map>
@@ -13,6 +14,7 @@ namespace {
 constexpr std::size_t kPage = 4096;
 // Enough reads in flight to keep an NVMe drive's queues full.
 constexpr std::size_t kWorkers = 128;
+constexpr std::size_t kShallow = 8;
 // Jobs a reader takes at once from a large gather.
 constexpr std::size_t kReadBatch = 8;
 constexpr std::size_t kCacheBytes = 128 * 1024 * 1024;
@@ -22,6 +24,9 @@ constexpr std::size_t kCacheBytes = 128 * 1024 * 1024;
 class EngramReader::Gather {
 public:
   std::size_t pending = 0;
+  std::size_t misses = 0;
+  std::size_t depth = 0;
+  std::chrono::steady_clock::time_point started;
   bool failed = false;
   // Repeated rows: copied from the first occurrence once the reads finish.
   std::vector<std::pair<const std::uint8_t*, std::uint8_t*>> copies;
@@ -61,6 +66,7 @@ std::unique_ptr<EngramReader> EngramReader::Open(platform::PlatformFile file,
       *error = "hy4: cannot open the Engram table for reading";
     return nullptr;
   }
+  r->depth_ = kWorkers;
   for (std::size_t i = 0; i < kWorkers; ++i)
     r->workers_.emplace_back([raw = r.get()] { raw->Worker(); });
   return r;
@@ -124,34 +130,73 @@ bool EngramReader::ReadOne(std::uint64_t row, std::uint8_t* dst,
   return true;
 }
 
+// Some filesystems serialize direct reads under contention. Time actual
+// prompt misses from the first dispatched row, not time spent in the queue.
+// Leave fast devices alone. For a slow gather try a shallower queue, keeping
+// it only if the next comparable gather takes at least a third less per row.
+void EngramReader::Observe(const Gather& g) {
+  if (g.depth != depth_ || sampled_ || g.failed)
+    return;
+  const auto elapsed = std::chrono::steady_clock::now() - g.started;
+  const double us =
+      std::chrono::duration<double, std::micro>(elapsed).count() / g.misses;
+  if (depth_ == kWorkers) {
+    if (us > 30) {
+      full_us_per_row_ = us;
+      depth_ = kShallow;
+    }
+  } else {
+    if (us * 1.5 > full_us_per_row_) {
+      depth_ = kWorkers;
+      wake_.notify_all();
+    }
+    sampled_ = true;
+  }
+}
+
 void EngramReader::Worker() {
   std::vector<std::uint8_t> buf;
   std::unique_lock lock(mutex_);
   for (;;) {
-    wake_.wait(lock,
-               [&] { return stop_ || !jobs_.empty() || !prefetch_.empty(); });
+    wake_.wait(lock, [&] {
+      return stop_ || (busy_ < depth_ && (!urgent_.empty() || !jobs_.empty() ||
+                                          !prefetch_.empty()));
+    });
     if (stop_)
       return;
-    std::deque<Job>& queue = jobs_.empty() ? prefetch_ : jobs_;
+    std::deque<Job>& queue = !urgent_.empty() ? urgent_
+                             : jobs_.empty()  ? prefetch_
+                                              : jobs_;
     Job batch[kReadBatch];
-    const std::size_t count = std::min(
-        queue.size() >= kWorkers * kReadBatch ? kReadBatch : 1, queue.size());
+    const std::size_t count =
+        queue.size() >= depth_ * kReadBatch ? kReadBatch : 1;
     for (std::size_t i = 0; i < count; ++i) {
       batch[i] = queue.front();
       queue.pop_front();
+      auto* g = batch[i].gather;
+      if (g && g->misses && !g->depth) {
+        g->depth = depth_;
+        g->started = std::chrono::steady_clock::now();
+      }
     }
+    ++busy_;
     lock.unlock();
     bool ok[kReadBatch];
     for (std::size_t i = 0; i < count; ++i)
       ok[i] = ReadOne(batch[i].row, batch[i].dst, buf);
     lock.lock();
+    --busy_;
     bool finished = false;
     for (std::size_t i = 0; i < count; ++i) {
       if (batch[i].gather == nullptr)
         continue;
       Gather& g = *batch[i].gather;
       g.failed = g.failed || !ok[i];
-      finished = --g.pending == 0 || finished;
+      if (--g.pending == 0) {
+        if (g.depth)
+          Observe(g);
+        finished = true;
+      }
     }
     if (finished)
       done_.notify_all();
@@ -181,8 +226,12 @@ std::shared_ptr<EngramReader::Gather> EngramReader::Start(
   {
     const std::lock_guard lock(mutex_);
     gather->pending = jobs.size();
-    jobs_.insert(urgent ? jobs_.begin() : jobs_.end(), jobs.begin(),
-                 jobs.end());
+    if (direct_ && !urgent && !sampled_ && jobs.size() >= 4 * kWorkers)
+      gather->misses = jobs.size();
+    // Decode submits modules in layer order. Pushing each to the front
+    // would delay the first layer behind reads for much later layers.
+    auto& queue = urgent ? urgent_ : jobs_;
+    queue.insert(queue.end(), jobs.begin(), jobs.end());
   }
   if (jobs.size() >= kWorkers) {
     wake_.notify_all();

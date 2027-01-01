@@ -33,8 +33,8 @@ public:
       std::uint64_t rows, std::uint32_t row_bytes, std::string* error);
 
   /// Starts reading rows `rows` (table row indices) into `out`, row i at
-  /// out + i * row_bytes. Gathers are served in the order they start, an
-  /// `urgent` one before every queued read; `out` must stay alive until Wait.
+  /// out + i * row_bytes. Urgent gathers precede queued prompt reads. Each
+  /// priority is FIFO; `out` must stay alive until Wait.
   [[nodiscard]] std::shared_ptr<Gather> Start(
       std::span<const std::uint64_t> rows, std::uint8_t* out,
       bool urgent = false);
@@ -62,6 +62,7 @@ private:
   bool ReadOne(std::uint64_t row, std::uint8_t* dst,
                std::vector<std::uint8_t>& buf);
   void Worker();
+  void Observe(const Gather& gather);
 
   platform::PlatformFile file_{platform::kInvalidFile};
   bool direct_ = false;
@@ -77,8 +78,13 @@ private:
   std::mutex mutex_;
   std::condition_variable wake_;
   std::condition_variable done_;
+  std::deque<Job> urgent_;
   std::deque<Job> jobs_;
-  std::deque<Job> prefetch_;  // served only while jobs_ is empty
+  std::deque<Job> prefetch_;
+  std::size_t depth_ = 0;
+  std::size_t busy_ = 0;
+  double full_us_per_row_ = 0;
+  bool sampled_ = false;
   bool stop_ = false;
 };
 

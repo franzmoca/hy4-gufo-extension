@@ -45,7 +45,7 @@ enum class CalibPoint {
   kHeadIn,
 };
 
-/// A resident weight: device bytes, ggml type (or kTypeExl3/kTypeHaloTq) and dimensions.
+/// A resident weight: device bytes, ggml or internal type and dimensions.
 struct Tensor {
   const void* data = nullptr;
   int type = 0;
@@ -69,9 +69,6 @@ struct Layer {
   // MoE.
   Tensor gate_inp, exp_bias, routed_down, routed_up, gate_exps, up_exps, down_exps, gate_shexp,
       up_shexp, down_shexp;
-  // wk_b split for prefill passes: values as binary16 bits, block scales.
-  const std::uint16_t* wk_b_q = nullptr;
-  const float* wk_b_d = nullptr;
   // Indexer.
   Tensor idx_k, idx_k_norm, idx_value, idx_gate, idx_ape, idx_comp_norm, idx_q_b, idx_proj;
   // Engram.
@@ -121,8 +118,7 @@ public:
   static constexpr std::uint32_t kVecMax = 16;
   /// Rows of each indexer layer's value and gate ring.
   static constexpr std::uint32_t kIndexerRing = kMaxChunk + 8;
-  /// Tokens whose indexer scores one launch computes ([kScoreRows][pools]
-  /// per session: 2.1 GB at 1M tokens).
+  /// Maximum number of tokens scored by one indexer launch.
   static constexpr std::uint32_t kScoreRows = 2048;
 
   ~Model();
@@ -344,15 +340,18 @@ public:
                                    std::string* error);
 
   /// Evaluates `tokens` (at most kTapRows) and keeps every one's logits
-  /// (PassLogits) until Keep.
-  [[nodiscard]] bool Verify(std::span<const std::int32_t> tokens, std::string* error);
+  /// (PassLogits) until Keep. If the sampler will read the full rows on the
+  /// host, compute them directly instead of screening for device sampling.
+  [[nodiscard]] bool Verify(std::span<const std::int32_t> tokens,
+                            std::string* error, bool host_logits = false);
   /// Decode passes of several sessions as one pass: each session's tokens
   /// as its own Step (one token) or Verify (more), with the same results;
-  /// at most Model::kVecMax tokens in all.
+  /// at most Model::kVecMax tokens in all. Only a singleton Verify can
+  /// request host logits; joint passes keep their shared device rows.
   [[nodiscard]] static bool DecodeBatch(
       std::span<Session* const> sessions,
-      std::span<const std::span<const std::int32_t>> tokens,
-      std::string* error);
+      std::span<const std::span<const std::int32_t>> tokens, std::string* error,
+      bool host_logits = false);
   /// Logits after token `row` of the last Verify, [n_vocab] on the host.
   [[nodiscard]] std::span<const float> PassLogits(std::uint32_t row) const;
   /// Keeps the first `tokens` (>= 1) tokens of the last Verify and forgets
@@ -532,10 +531,8 @@ private:
   // keys [max_context / kpool][idx_dim].
   std::vector<float*> idx_rows_;
   std::vector<float*> idx_pooled_;
-  // Indexer scores [kScoreRows][pool rows] and selections
-  // [MaxChunk()][(top pools + 1) kpool].
+  // Indexer score fallback [kVecMax][pool rows].
   float* score_ = nullptr;
-  std::int32_t* sel_ = nullptr;
   // Draft taps (EnableTaps): rows [kTapRows][n_embd] and, per tapped layer,
   // selections [kTapRows][tap_sel_count_]; tap_row_ is the frontier's row.
   // The scratch of the pass being evaluated (Model::scratch_ or

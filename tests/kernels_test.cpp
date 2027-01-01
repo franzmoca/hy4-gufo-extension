@@ -537,25 +537,12 @@ void TestGemv() {
                    heads = 2, nt = 77, row = m + n_rot;
     const auto aw = RandomQ8_0(heads * m * nope / 32);
     const auto aq = Random(nt * heads * hk);
-    uint16_t* wq = Device(std::vector<uint16_t>(aw.size() * 32));
-    float* wd = Device(std::vector<float>(aw.size()));
-    Expect(hy4_q8_0_split(Device(aw), aw.size(), wq, wd, nullptr) == 0,
-           "q8_0_split status");
-    std::vector<double> split(aw.size() * 32);
-    {
-      const auto bits = Host(wq, aw.size() * 32);
-      const auto hd = Host(wd, aw.size());
-      for (std::size_t i = 0; i < split.size(); ++i) {
-        split[i] = HalfValue(bits[i]);
-        Expect(split[i] == aw[i / 32].qs[i % 32], "q8_0_split values");
-      }
-      for (std::size_t b = 0; b < aw.size(); ++b)
-        Expect(hd[b] == HalfValue(aw[b].d), "q8_0_split scales");
-    }
     uint16_t* out = Device(std::vector<uint16_t>(nt * heads * row));
-    Expect(hy4_mla_absorb(wq, wd, Device(aq), out, nt, heads, nope, n_rot, m,
-                          nullptr) == 0,
-           "mla_absorb status");
+    const auto* daw = Device(aw);
+    const auto* daq = Device(aq);
+    Expect(
+        hy4_mla_absorb(daw, daq, out, nt, heads, nope, n_rot, m, nullptr) == 0,
+        "mla_absorb status");
     const auto got_bits = Host(out, nt * heads * row);
     std::vector<float> got(nt * heads * row);
     std::vector<double> want(nt * heads * row);
@@ -595,11 +582,10 @@ void TestGemv() {
         Expect(
             hy4_rope_3d(dq_sep, dpos, hw_ptr, nt, heads, (uint64_t)heads * hk,
                         hk, nope, n_rot, 10000.0f, nullptr) == 0 &&
-                hy4_mla_absorb(wq, wd, dq_sep, out_sep, nt, heads, nope, n_rot,
-                               m, nullptr) == 0 &&
-                hy4_mla_absorb_rope(wq, wd, Device(aq), dpos, hw_ptr, 10000.0f,
-                                    out_fus, nt, heads, nope, n_rot, m,
-                                    nullptr) == 0,
+                hy4_mla_absorb(daw, dq_sep, out_sep, nt, heads, nope, n_rot, m,
+                               nullptr) == 0 &&
+                hy4_mla_absorb_rope(daw, daq, dpos, hw_ptr, 10000.0f, out_fus,
+                                    nt, heads, nope, n_rot, m, nullptr) == 0,
             "mla_absorb_rope status");
         const auto hsep = Host(out_sep, nt * heads * row);
         const auto hfus = Host(out_fus, nt * heads * row);
@@ -628,9 +614,9 @@ void TestGemv() {
         uint16_t* out_one = Device(std::vector<uint16_t>(heads * row));
         const uint32_t check_t = 16;
         Expect(hy4_mla_absorb_rope(
-                   wq, wd, Device(aq) + (std::size_t)check_t * heads * hk,
-                   dpos + check_t, hw_ptr ? hw_ptr + 2 * check_t : nullptr,
-                   10000.0f, out_one, 1, heads, nope, n_rot, m, nullptr) == 0,
+                   daw, daq + (std::size_t)check_t * heads * hk, dpos + check_t,
+                   hw_ptr ? hw_ptr + 2 * check_t : nullptr, 10000.0f, out_one,
+                   1, heads, nope, n_rot, m, nullptr) == 0,
                "mla_absorb_rope single-token status");
         const auto hone = Host(out_one, heads * row);
         Expect(std::equal(hone.begin(), hone.end(),
@@ -638,12 +624,12 @@ void TestGemv() {
                hw_ptr ? "mla_absorb_rope 3d token-invariant"
                       : "mla_absorb_rope 1d token-invariant");
       }
-      Expect(hy4_mla_absorb_rope(wq, wd, Device(aq), dpos, dhw, 10000.0f, out,
-                                 nt, heads, nope, 32, m, nullptr) != 0,
+      Expect(hy4_mla_absorb_rope(daw, daq, dpos, dhw, 10000.0f, out, nt, heads,
+                                 nope, 32, m, nullptr) != 0,
              "mla_absorb_rope rejects 3d n_rot != 64");
     }
-    Expect(hy4_mla_absorb(nullptr, nullptr, nullptr, nullptr, 1, 1, nope, n_rot,
-                          256, nullptr) != 0,
+    Expect(hy4_mla_absorb(nullptr, nullptr, nullptr, 1, 1, nope, n_rot, 256,
+                          nullptr) != 0,
            "mla_absorb rejects kv_lora 256");
   }
 }
@@ -2068,6 +2054,87 @@ void TestBf16() {
 // dispatch distinguishes, each token equal to a one-token call, the split
 // layout (scratch) equal to the lane layout (none), pairs equal to single
 // calls, and the fused SwiGLU.
+// Exercise both sides of the 16-row boundary, including the final partial
+// workgroup, with single-slot, grouped, task-major and prefill readers.
+void TestExpertPanels() {
+  constexpr uint32_t m = 48, k = 1536, experts = 16, slots = 129 * experts;
+  constexpr uint64_t bytes = m * k / 256 * 144;
+  auto* g = Device(RandomQuant(HY4_TYPE_Q4_K, m * experts, k));
+  auto* u = Device(RandomQuant(HY4_TYPE_Q4_K, m * experts, k));
+  std::vector<int32_t> ids(slots);
+  for (uint32_t i = 0; i < slots; ++i)
+    ids[i] = i % experts;
+  auto* did = Device(ids);
+  auto* plan = Device(std::vector<int32_t>(hy4_expert_plan_ints()));
+  auto* dx = Device(Random(16 * k));
+  auto* rw = Device(Random(slots, 0.1f, 1.0f));
+  auto* y = Device(std::vector<float>(slots * m));
+  const auto x = Random(slots * k);
+  std::vector<uint16_t> half(x.size());
+  std::transform(x.begin(), x.end(), half.begin(), HalfBits);
+  auto* xh = Device(half);
+  auto* yh = Device(std::vector<uint16_t>(slots * m));
+  auto* dr = Device(std::vector<int32_t>(slots));
+  auto* db = Device(std::vector<int32_t>(experts + 1));
+  auto* dt =
+      Device(std::vector<int32_t>(hy4_f16_routed_max_tiles(slots, experts)));
+  auto* routes = Device(std::vector<int32_t>(16, 1));
+  const auto run = [&](int type) {
+    std::vector<uint8_t> results;
+    const auto capture = [&](auto* p, uint32_t count) {
+      const auto offset = results.size();
+      const auto size = count * sizeof(*p);
+      results.resize(offset + size);
+      Expect(hipDeviceSynchronize() == hipSuccess &&
+                 hipMemcpy(results.data() + offset, p, size,
+                           hipMemcpyDeviceToHost) == hipSuccess,
+             "panel readback");
+    };
+    const int sentinel = type == HY4_TYPE_Q4_K ? 0x5c : 0xa3;
+    for (uint32_t n : {1u, 2u, 4u, 6u, 7u, 8u, 13u, 16u}) {
+      Expect(hy4_expert_plan(routes, n, plan, nullptr) == 0, "panel plan");
+      for (bool pair : {false, true}) {
+        Expect(hipMemset(y, sentinel, n * m * sizeof(*y)) == hipSuccess &&
+                   hy4_gemv_experts(type, g, pair ? u : nullptr, bytes, dx, 1,
+                                    routes, plan, pair ? rw : nullptr, 0.3f, y,
+                                    m, k, n, n, nullptr) == 0,
+               "panel decode");
+        capture(y, n * m);
+      }
+    }
+    for (uint32_t n : {127u, 128u, 129u}) {
+      const auto count = n * experts;
+      const auto nt = hy4_f16_routed_max_tiles(count, experts);
+      Expect(hy4_f16_routed_plan_gpu(did, count, experts, dr, db, dt, nt,
+                                     nullptr) == 0,
+             "panel prefill plan");
+      Expect(hipMemset(yh, sentinel, count * m * sizeof(*yh)) == hipSuccess &&
+                 hy4_f16_routed(type, g, u, bytes, xh, experts, dr, db, dt, nt,
+                                rw, 0.3f, yh, m, k, nullptr) == 0,
+             "panel prefill gate/up");
+      capture(yh, count * m);
+      Expect(hipMemset(y, sentinel, count * m * sizeof(*y)) == hipSuccess &&
+                 hy4_f16_routed(type, g, nullptr, bytes, xh, 1, dr, db, dt, nt,
+                                nullptr, 0.0f, y, m, k, nullptr) == 0,
+             "panel prefill down");
+      capture(y, count * m);
+    }
+    return results;
+  };
+  const auto raw = run(HY4_TYPE_Q4_K);
+  for (auto* p : {g, u})
+    Expect(hy4_pack_q4_experts(p, m * experts, nullptr) == 0, "pack experts");
+  Expect(run(HY4_TYPE_Q4_PANEL) == raw, "panels match row-major experts");
+  for (auto* p : {g, u})
+    (void)hipFree(p);
+  for (auto* p : {did, routes, plan, dr, db, dt})
+    (void)hipFree(p);
+  for (auto* p : {dx, rw, y})
+    (void)hipFree(p);
+  for (auto* p : {xh, yh})
+    (void)hipFree(p);
+}
+
 // hy4_gemv_experts against a double reference, and verify passes (slots
 // sharing experts) bit for bit against one-slot launches.
 void TestExpertGemv() {
@@ -2299,7 +2366,45 @@ void TestDecodeGemv() {
   (void)hipFree(scratch);
 }
 
+// The two projections exchange their input and output widths. The latent
+// branch consumes a different activation and must not read the shared one.
+void TestSharedLatent() {
+  constexpr uint32_t h = 3072, d = 1536, n = HY4_GEMV_MAX_TOKENS;
+  auto* down = Device(RandomQuant(HY4_TYPE_Q8_0, h, d));
+  auto* route = Device(RandomQuant(HY4_TYPE_Q8_0, d, h));
+  auto* mid = Device(Random(n * d));
+  auto* cur = Device(Random(n * h));
+  auto* shared = Device(std::vector<float>(n * h));
+  auto* latent = Device(std::vector<float>(n * d));
+  auto* scratch = Device(std::vector<uint8_t>(hy4_gemv_scratch_bytes()));
+  Expect(hy4_gemv(HY4_TYPE_Q8_0, down, mid, shared, h, d, n, nullptr,
+                  nullptr) == 0 &&
+             hy4_gemv(HY4_TYPE_Q8_0, route, cur, latent, d, h, n, nullptr,
+                      nullptr) == 0,
+         "separate shared and latent projections");
+  const auto a = Host(shared, n * h), b = Host(latent, n * d);
+  for (uint32_t cols : {3u, 5u, 7u, 9u, 16u, 4u, 6u, 8u}) {
+    (void)hipMemset(shared, 0xff, n * h * sizeof(float));
+    (void)hipMemset(latent, 0xff, n * d * sizeof(float));
+    Expect(hy4_gemv_q8_0_shared_latent(down, mid, shared, route, cur, latent,
+                                       cols, scratch, nullptr) == 0,
+           "joint projection status");
+    Expect(std::memcmp(Host(shared, cols * h).data(), a.data(),
+                       cols * h * sizeof(float)) == 0 &&
+               std::memcmp(Host(latent, cols * d).data(), b.data(),
+                           cols * d * sizeof(float)) == 0,
+           "joint projection equals two lane launches");
+  }
+  for (auto* p : {down, route, scratch})
+    (void)hipFree(p);
+  for (auto* p : {mid, cur, shared, latent})
+    (void)hipFree(p);
+}
+
 void TestF16Matmul() {
+  Expect(hy4_f16_dense(HY4_TYPE_Q8_0, nullptr, nullptr, nullptr, 256, 128, 0, 1,
+                       HY4_F16_X_HALF, nullptr) != 0,
+         "f16_dense rejects empty K before preloading weights");
   const auto half_round = [](const std::vector<float>& x) {
     std::vector<double> r(x.size());
     for (std::size_t i = 0; i < x.size(); ++i)
@@ -3219,27 +3324,33 @@ void TestDecodeFusions() {
   Expect(std::memcmp(c1.data(), c2.data(), c1.size() * sizeof(float)) == 0,
          "rms_norm_pair_cat bit-exact");
 
-  // 3. hy4_gemv_q8_0_pair_strided == 2x hy4_gemv_q8_0_grouped + 2x copy_2d
+  // 3. Compare both projections, including a one-token tail after two tiles.
   const uint32_t m = 128, k = 128, n = 7;
   const auto qw1 = RandomQuant(HY4_TYPE_Q8_0, m, k);
   const auto qw2 = RandomQuant(HY4_TYPE_Q8_0, m, k);
-  const auto ix = Random(n * k);
   auto* dqw1 = Device(qw1);
   auto* dqw2 = Device(qw2);
-  auto* dix = Device(ix);
-  float* out1 = Device(std::vector<float>(n * 2 * m));
-  float* out2 = Device(std::vector<float>(n * 2 * m));
-  Expect(hy4_gemv_q8_0_grouped(dqw1, dix, out1, m, k, 1, n, k, 0, 2 * m, 0,
-                               nullptr) == 0 &&
-             hy4_gemv_q8_0_grouped(dqw2, dix, out1 + m, m, k, 1, n, k, 0, 2 * m,
-                                   0, nullptr) == 0,
-         "gemv_q8_0_pair_strided ref status");
-  Expect(
-      hy4_gemv_q8_0_pair_strided(dqw1, dqw2, dix, out2, m, k, n, nullptr) == 0,
-      "gemv_q8_0_pair_strided status");
-  const auto p1 = Host(out1, n * 2 * m), p2 = Host(out2, n * 2 * m);
-  Expect(std::memcmp(p1.data(), p2.data(), p1.size() * sizeof(float)) == 0,
-         "gemv_q8_0_pair_strided bit-exact");
+  auto check_pair = [&](const std::vector<float>& input) {
+    const auto count = static_cast<uint32_t>(input.size() / k);
+    auto* dix = Device(input);
+    float* out1 = Device(std::vector<float>(count * 2 * m));
+    float* out2 = Device(std::vector<float>(count * 2 * m));
+    Expect(hy4_gemv_q8_0_grouped(dqw1, dix, out1, m, k, 1, count, k, 0, 2 * m,
+                                 0, nullptr) == 0 &&
+               hy4_gemv_q8_0_grouped(dqw2, dix, out1 + m, m, k, 1, count, k, 0,
+                                     2 * m, 0, nullptr) == 0,
+           "gemv_q8_0_pair_strided ref status");
+    Expect(hy4_gemv_q8_0_pair_strided(dqw1, dqw2, dix, out2, m, k, count,
+                                      nullptr) == 0,
+           "gemv_q8_0_pair_strided status");
+    const auto p1 = Host(out1, count * 2 * m), p2 = Host(out2, count * 2 * m);
+    Expect(std::memcmp(p1.data(), p2.data(), p1.size() * sizeof(float)) == 0,
+           "gemv_q8_0_pair_strided bit-exact");
+  };
+  check_pair(Random(n * k));
+  std::vector<float> tail(17 * k);
+  std::iota(tail.begin(), tail.end(), 1.0f);
+  check_pair(tail);
 
   // 4. hy4_mla_prep_store == hy4_mla_prep + hy4_store_rows_half
   const uint32_t ql = 256, kvl = 128, nrot = 64, dk = kvl + nrot, ring = 32;
@@ -3555,6 +3666,8 @@ int main() {
     }
     (void)d_bytes;
   }
+  TestExpertPanels();
+  TestSharedLatent();
   if (g_failures) {
     std::fprintf(stderr, "%d failures\n", g_failures);
     return 1;

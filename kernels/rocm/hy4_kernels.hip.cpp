@@ -301,14 +301,34 @@ __global__ void __launch_bounds__(kBlock)
   const uint32_t lane = threadIdx.x % warpSize;
   const uint32_t warp = threadIdx.x / warpSize;
   const uint32_t warps = (blockDim.x + warpSize - 1) / warpSize;
+  // Keep the 16, 8, 4, 2, 1 XOR tree. Exchange different tokens in
+  // each direction until each group owns one token, then finish locally.
+  static_assert(T > 0 && 32 % T == 0);
+  constexpr int kLanes = 32 / T;
 #pragma unroll
-  for (uint32_t tt = 0; tt < T; ++tt)
+  for (uint32_t m = 0; m <= NM; ++m) {
+    float v[T];
 #pragma unroll
-    for (uint32_t m = 0; m <= NM; ++m) {
-      const float v = WarpSum(mix[tt][m]);
-      if (lane == 0)
-        scratch[tt * (NM + 1) + m][warp] = v;
+    for (uint32_t tt = 0; tt < T; ++tt)
+      v[tt] = mix[tt][m];
+#pragma unroll
+    for (int offset = 16; offset >= kLanes; offset >>= 1) {
+      const bool upper = lane & offset;
+#pragma unroll
+      for (int j = 0; j < offset / kLanes; ++j) {
+        const float a = v[j], b = v[j + offset / kLanes];
+        const float peer = __shfl_xor(upper ? a : b, offset);
+        // Preserve the operand order of the original lane-zero sum.
+        v[j] = (upper ? peer : a) + (upper ? b : peer);
+      }
     }
+    float sum = v[0];
+#pragma unroll
+    for (int offset = kLanes / 2; offset > 0; offset >>= 1)
+      sum += __shfl_xor(sum, offset);
+    if (lane % kLanes == 0)
+      scratch[(lane / kLanes) * (NM + 1) + m][warp] = sum;
+  }
   __syncthreads();
   for (uint32_t j = threadIdx.x; j < kValues; j += blockDim.x) {
     const uint32_t tt = j / (NM + 1), m = j % (NM + 1);
@@ -551,7 +571,7 @@ __global__ void __launch_bounds__(kBlock)
   }
 }
 
-template<uint32_t HC, uint32_t kPer>
+template<uint32_t HC, uint32_t kPer, bool Recent = false>
 __global__ void __launch_bounds__(kBlock)
     HcApplyNormFast(const float* __restrict__ h,
                     const float* __restrict__ partial,
@@ -564,7 +584,8 @@ __global__ void __launch_bounds__(kBlock)
   __shared__ float mix_s[kHcMaxMix + 1];
   __shared__ float pre_s[HC];
   __shared__ float scratch[32];
-  const uint32_t t = blockIdx.y;
+  // A wide post-mix exceeds cache. Read its last published residuals first.
+  const uint32_t t = Recent ? gridDim.y - 1 - blockIdx.y : blockIdx.y;
   const uint32_t n_mix = post ? 2 * HC : HC;
   const float* part = partial + (uint64_t)t * kHcSlices * (kHcMaxMix + 1);
   if (threadIdx.x <= n_mix) {
@@ -998,33 +1019,24 @@ __device__ __forceinline__ void GemvQ8_0RowsBody(
     const bool odd = bs & 1;
     const uint16_t dh = odd ? (uint16_t)(v[0] >> 16) : (uint16_t)v[0];
     const float d = __half2float(__ushort_as_half(dh));
-    float sum[kCols] = {};
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      const uint32_t word =
-          odd ? v[i + 1] : __builtin_amdgcn_alignbit(v[i + 1], v[i], 16);
-      const float q0 = (float)(int8_t)(word);
-      const float q1 = (float)(int8_t)(word >> 8);
-      const float q2 = (float)(int8_t)(word >> 16);
-      const float q3 = (float)(int8_t)(word >> 24);
-#pragma unroll
-      for (uint32_t t = 0; t < kCols; ++t) {
-        if constexpr (kCols > 1)
-          if (t >= nt)
-            break;
-        const float* xp = x + t * x_tok + g * x_grp + bs * 32 + 4 * i;
-        sum[t] = fmaf(q0, xp[0], sum[t]);
-        sum[t] = fmaf(q1, xp[1], sum[t]);
-        sum[t] = fmaf(q2, xp[2], sum[t]);
-        sum[t] = fmaf(q3, xp[3], sum[t]);
-      }
-    }
+    // Finish a token's dot before advancing to the next. This keeps the
+    // active-column test outside the word loop without reordering any FMAs.
 #pragma unroll
     for (uint32_t t = 0; t < kCols; ++t) {
       if constexpr (kCols > 1)
         if (t >= nt)
           break;
-      acc[t] = fmaf(d, sum[t], acc[t]);
+      float sum = 0.0f;
+      const float* xp = x + t * x_tok + g * x_grp + bs * 32;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const uint32_t word =
+            odd ? v[i + 1] : __builtin_amdgcn_alignbit(v[i + 1], v[i], 16);
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+          sum = fmaf((float)(int8_t)(word >> (8 * j)), xp[4 * i + j], sum);
+      }
+      acc[t] = fmaf(d, sum, acc[t]);
     }
   }
   if constexpr (kWaves > 1) {
@@ -2410,7 +2422,7 @@ __device__ __forceinline__ float4 Load4(const __half* w) {
   const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
   return make_float4(lo.x, lo.y, hi.x, hi.y);
 }
-template<typename W>
+template<typename W, bool kWide = false>
 __global__ void __launch_bounds__(256)
     SgemmNt(const float* __restrict__ x, const W* __restrict__ w,
             float* __restrict__ y, uint32_t n, uint32_t m, uint32_t k) {
@@ -2424,6 +2436,7 @@ __global__ void __launch_bounds__(256)
   // issued before this step's products.
   const uint32_t lrow = tid / 8, lcol = (tid % 8) * 4;
   float4 xv[2], wv[4];
+  uint4 packed[2];
   const auto load = [&](uint32_t c0) {
 #pragma unroll
     for (uint32_t i = 0; i < 2; ++i) {
@@ -2432,11 +2445,21 @@ __global__ void __launch_bounds__(256)
                                                        c0 + lcol)
                     : make_float4(0.f, 0.f, 0.f, 0.f);
     }
+    if constexpr (kWide) {
+      // Contiguous octets give each lane two aligned BF16 packets.
 #pragma unroll
-    for (uint32_t i = 0; i < 4; ++i) {
-      const uint32_t r = r0 + lrow + 32 * i;
-      wv[i] = r < m ? Load4(w + (uint64_t)r * k + c0 + lcol)
-                    : make_float4(0.f, 0.f, 0.f, 0.f);
+      for (uint32_t i = 0; i < 2; ++i) {
+        const uint32_t r = r0 + tid / 4 + 64 * i;
+        packed[i] = *reinterpret_cast<const uint4*>(w + (uint64_t)r * k + c0 +
+                                                    8 * (tid % 4));
+      }
+    } else {
+#pragma unroll
+      for (uint32_t i = 0; i < 4; ++i) {
+        const uint32_t r = r0 + lrow + 32 * i;
+        wv[i] = r < m ? Load4(w + (uint64_t)r * k + c0 + lcol)
+                      : make_float4(0.f, 0.f, 0.f, 0.f);
+      }
     }
   };
   float acc[4][8] = {};
@@ -2449,12 +2472,27 @@ __global__ void __launch_bounds__(256)
       xs[lcol + 2][lrow + 32 * i] = xv[i].z;
       xs[lcol + 3][lrow + 32 * i] = xv[i].w;
     }
+    if constexpr (kWide) {
 #pragma unroll
-    for (uint32_t i = 0; i < 4; ++i) {
-      ws[lcol][lrow + 32 * i] = wv[i].x;
-      ws[lcol + 1][lrow + 32 * i] = wv[i].y;
-      ws[lcol + 2][lrow + 32 * i] = wv[i].z;
-      ws[lcol + 3][lrow + 32 * i] = wv[i].w;
+      for (uint32_t i = 0; i < 2; ++i) {
+        const uint32_t r = tid / 4 + 64 * i;
+        const uint4 data = packed[i];
+        const uint32_t words[] = {data.x, data.y, data.z, data.w};
+#pragma unroll
+        for (uint32_t j = 0; j < 4; ++j) {
+          const uint32_t c = 8 * (tid % 4) + 2 * j;
+          ws[c][r] = __uint_as_float(words[j] << 16);
+          ws[c + 1][r] = __uint_as_float(words[j] & 0xffff0000u);
+        }
+      }
+    } else {
+#pragma unroll
+      for (uint32_t i = 0; i < 4; ++i) {
+        ws[lcol][lrow + 32 * i] = wv[i].x;
+        ws[lcol + 1][lrow + 32 * i] = wv[i].y;
+        ws[lcol + 2][lrow + 32 * i] = wv[i].z;
+        ws[lcol + 3][lrow + 32 * i] = wv[i].w;
+      }
     }
     __syncthreads();
     if (c0 + kSgK < k)
@@ -3300,6 +3338,14 @@ constexpr uint32_t kMlaPvTiles = kMlaDv / kMlaSplit / 16;  // 8
 using MlaHalf16 =
     __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
 using MlaFloat8 = __attribute__((__vector_size__(8 * sizeof(float)))) float;
+using MlaFloat4 = __attribute__((__vector_size__(4 * sizeof(float)))) float;
+
+// A softmax lane owns four consecutive keys in each aligned LDS plane.
+__device__ __forceinline__ MlaFloat4 MlaLoad4(const float* p) {
+  MlaFloat4 v;
+  __builtin_memcpy(&v, __builtin_assume_aligned(p, 16), sizeof(v));
+  return v;
+}
 
 __device__ __forceinline__ MlaFloat8 MlaWmma(MlaHalf16 a, MlaHalf16 b,
                                              MlaFloat8 c) {
@@ -3336,7 +3382,7 @@ __global__ void __launch_bounds__(32 * kMlaWaves)
                float scale, _Float16* out, uint32_t heads) {
   __shared__ __align__(16) _Float16 kt[kMlaTile * kMlaKtPitch];
   __shared__ __align__(16) _Float16 probs[kMlaHeads * kMlaProbPitch];
-  __shared__ float part[kMlaSplit][kMlaHeads][kMlaTile];
+  __shared__ __align__(16) float part[kMlaSplit][kMlaHeads][kMlaTile];
   __shared__ int32_t rows[kMlaTile];
   __shared__ float m_s[kMlaHeads], l_s[kMlaHeads], alpha_s[kMlaHeads];
 
@@ -3437,15 +3483,18 @@ __global__ void __launch_bounds__(32 * kMlaWaves)
       const uint32_t h = tid / kLanes;
       const uint32_t k0 = tid % kLanes * kKeys;
       const float m_old = m_s[h];
+      static_assert(kKeys == 4);
+      MlaFloat4 dots[kMlaSplit];
+#pragma unroll
+      for (uint32_t p = 0; p < kMlaSplit; ++p)
+        dots[p] = MlaLoad4(&part[p][h][k0]);
       float x[kKeys];
       float mx = m_old;
 #pragma unroll
       for (uint32_t k = 0; k < kKeys; ++k) {
         float v = -INFINITY;
         if (rows[k0 + k] >= 0)
-          v = (part[0][h][k0 + k] + part[1][h][k0 + k] + part[2][h][k0 + k] +
-               part[3][h][k0 + k]) *
-              scale;
+          v = (dots[0][k] + dots[1][k] + dots[2][k] + dots[3][k]) * scale;
         x[k] = v;
         mx = fmaxf(mx, v);
       }
@@ -3541,7 +3590,7 @@ __global__ void __launch_bounds__(512)
   constexpr uint32_t kGroups = (kVecLoads + kThreads - 1) / kThreads;  // 5
   __shared__ __align__(16) _Float16 kt[kMlaTile * kMlaKtPitch];
   __shared__ __align__(16) _Float16 probs[kQ * kMlaProbPitch];
-  __shared__ float part[kMlaSplit][kQ][16];
+  __shared__ __align__(16) float part[kMlaSplit][kQ][16];
   __shared__ int32_t rows[kMlaTile];
   __shared__ float m_s[kQ], l_s[kQ], alpha_s[kQ];
 
@@ -3659,6 +3708,10 @@ __global__ void __launch_bounds__(512)
       __syncthreads();
       if ((kl >> 2) == b) {
         const uint32_t base_k = (kl & 3) * 4;
+        MlaFloat4 dots[kMlaSplit];
+#pragma unroll
+        for (uint32_t p = 0; p < kMlaSplit; ++p)
+          dots[p] = MlaLoad4(&part[p][qi][base_k]);
 #pragma unroll
         for (uint32_t kk = 0; kk < 4; ++kk) {
           const uint32_t kidx = base_k + kk;
@@ -3667,10 +3720,10 @@ __global__ void __launch_bounds__(512)
             const int32_t kpos = k_base0 + (int32_t)(j0 + b * 16 + kidx);
             valid = kpos >= my_lo && kpos <= my_p;
           }
-          x[kk] = valid ? (part[0][qi][kidx] + part[1][qi][kidx] +
-                           part[2][qi][kidx] + part[3][qi][kidx]) *
-                              scale
-                        : -INFINITY;
+          x[kk] =
+              valid ? (dots[0][kk] + dots[1][kk] + dots[2][kk] + dots[3][kk]) *
+                          scale
+                    : -INFINITY;
         }
       }
       if (b == 0)
@@ -3768,30 +3821,16 @@ __global__ void __launch_bounds__(512)
   }
 }
 
-// Splits Q8_0 blocks into their values as binary16 (exact for int8) and
-// their scales as FP32.
-__global__ void Q8_0Split(const uint8_t* src, uint64_t blocks, _Float16* q,
-                          float* d) {
-  const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= blocks * 32)
-    return;
-  const uint8_t* blk = src + (i / 32) * 34;
-  q[i] = (_Float16)(int8_t)blk[2 + i % 32];
-  if (i % 32 == 0)
-    d[i / 32] = (float)*reinterpret_cast<const _Float16*>(blk);
-}
-
 // MLA query absorption for prefill passes: out[t, h] = [wk_b[h] . q_nope,
-// q_rope] in binary16, the operand layout MlaPrefill reads. wk_b is split by
-// Q8_0Split. Block (head h, 64 tokens), sixteen waves; wave w owns outputs
+// q_rope] in binary16, the operand layout MlaPrefill reads.
+// Block (head h, 64 tokens), sixteen waves; wave w owns outputs
 // 32 w .. 32 w + 31 of the four 16-token tiles, so each weight fragment feeds
 // four products. Heads vary fastest across the grid, so the blocks in flight
 // read and write neighbouring rows (token-major order ran at half the
-// bandwidth). q_nope is staged once in LDS as binary16, and the next step's
-// weight fragments load during this step's products. A 16-wide k step lies
-// inside one 32-value block, so each block's two steps accumulate apart and
-// are scaled by the output row's block scale; every output sums in the same
-// order whatever the token count. Results leave through LDS as whole rows.
+// bandwidth). Stage q_nope once in LDS and read wk_b directly from the Q8_0
+// blocks used for decode. Both 16-wide steps of a block share a scale; int8
+// converts exactly to binary16. Scale each block's sum in the same order
+// whatever the token count. Results leave through LDS as whole rows.
 constexpr uint32_t kAbsTok = 64;
 constexpr uint32_t kAbsTiles = kAbsTok / 16;
 constexpr uint32_t kAbsOut = 512;
@@ -3800,10 +3839,9 @@ constexpr uint32_t kAbsOutPitch = kAbsOut + 8;
 
 template<bool kRope>
 __global__ void __launch_bounds__(512)
-    MlaAbsorb(const _Float16* wq, const float* wd, const float* q,
-              const int32_t* pos, const int32_t* pos_hw, float base,
-              _Float16* out, uint32_t n, uint32_t heads, uint32_t nope,
-              uint32_t n_rot) {
+    MlaAbsorb(const BlockQ8_0* wk_b, const float* q, const int32_t* pos,
+              const int32_t* pos_hw, float base, _Float16* out, uint32_t n,
+              uint32_t heads, uint32_t nope, uint32_t n_rot) {
   __shared__ __align__(16) _Float16 xs[kAbsTok * (kAbsMaxK + 8)];
   __shared__ __align__(16) _Float16 os[16 * kAbsOutPitch];
   const uint32_t tid = threadIdx.x;
@@ -3815,7 +3853,7 @@ __global__ void __launch_bounds__(512)
   const uint32_t g = blockIdx.x;
   const uint32_t t0 = blockIdx.y * kAbsTok;
   const uint32_t o0 = wave * 32;
-  const uint32_t steps = nope / 16;
+  const uint32_t blocks = nope / 32;
   const uint32_t head_k = nope + n_rot;
   const uint32_t row_out = kAbsOut + n_rot;
 
@@ -3832,53 +3870,42 @@ __global__ void __launch_bounds__(512)
       d[3] = (_Float16)v.w;
     }
 
-  const _Float16* wr[2];
-  float dv[2][kAbsMaxK / 32];
-#pragma unroll
-  for (uint32_t c = 0; c < 2; ++c) {
-    const uint64_t o = (uint64_t)g * kAbsOut + o0 + c * 16 + row;
-    wr[c] = wq + o * nope;
-#pragma unroll
-    for (uint32_t b = 0; b < kAbsMaxK / 32; ++b)
-      dv[c][b] = b < nope / 32 ? wd[o * (nope / 32) + b] : 0.0f;
-  }
-  MlaHalf16 bv[2] = {MlaLoad16(wr[0]), MlaLoad16(wr[1])};
   __syncthreads();
-
   MlaFloat8 acc[kAbsTiles][2] = {};
-  MlaFloat8 part[kAbsTiles][2] = {};
-  for (uint32_t s = 0; s < steps; ++s) {
-    const uint32_t kk = s * 16;
-    MlaHalf16 nb[2] = {bv[0], bv[1]};
-    if (s + 1 < steps) {
-      nb[0] = MlaLoad16(wr[0] + kk + 16);
-      nb[1] = MlaLoad16(wr[1] + kk + 16);
-    }
+  for (uint32_t b = 0; b < blocks; ++b) {
+    BlockQ8_0 w[2];
 #pragma unroll
-    for (uint32_t r = 0; r < kAbsTiles; ++r) {
-      const MlaHalf16 a = MlaLoad16(xs + (r * 16 + row) * pitch + kk);
-#pragma unroll
-      for (uint32_t c = 0; c < 2; ++c)
-        part[r][c] = MlaWmma(a, bv[c], part[r][c]);
+    for (uint32_t c = 0; c < 2; ++c) {
+      const uint64_t o = (uint64_t)g * kAbsOut + o0 + c * 16 + row;
+      w[c] = wk_b[o * blocks + b];
     }
-    if (s % 2 == 1) {
+    MlaFloat8 part[kAbsTiles][2] = {};
+#pragma unroll
+    for (uint32_t j = 0; j < 2; ++j) {
+      MlaHalf16 bv[2];
 #pragma unroll
       for (uint32_t c = 0; c < 2; ++c) {
-        float d = 0.0f;
+        using I8x16 = __attribute__((__vector_size__(16))) int8_t;
+        I8x16 bytes;
+        __builtin_memcpy(&bytes, w[c].qs + j * 16, sizeof(bytes));
+        bv[c] = __builtin_convertvector(bytes, MlaHalf16);
+      }
 #pragma unroll
-        for (uint32_t b = 0; b < kAbsMaxK / 32; ++b)
-          d = b == s / 2 ? dv[c][b] : d;
+      for (uint32_t r = 0; r < kAbsTiles; ++r) {
+        const MlaHalf16 a =
+            MlaLoad16(xs + (r * 16 + row) * pitch + b * 32 + j * 16);
 #pragma unroll
-        for (uint32_t r = 0; r < kAbsTiles; ++r) {
-#pragma unroll
-          for (uint32_t i = 0; i < 8; ++i)
-            acc[r][c][i] += d * part[r][c][i];
-          part[r][c] = MlaFloat8{};
-        }
+        for (uint32_t c = 0; c < 2; ++c)
+          part[r][c] = MlaWmma(a, bv[c], part[r][c]);
       }
     }
-    bv[0] = nb[0];
-    bv[1] = nb[1];
+#pragma unroll
+    for (uint32_t r = 0; r < kAbsTiles; ++r)
+#pragma unroll
+      for (uint32_t c = 0; c < 2; ++c)
+#pragma unroll
+        for (uint32_t i = 0; i < 8; ++i)
+          acc[r][c][i] += __half2float(w[c].d) * part[r][c][i];
   }
 
   // One 16-token tile at a time: fragments to LDS, then whole rows out, the
@@ -4160,7 +4187,11 @@ int hy4_hc_post_pre_norm(const float* y, const float* post_prev, float* h,
   }
   constexpr uint32_t kPer = 12;
   auto* oh = reinterpret_cast<_Float16*>(out_half);
-  if (hc == 4 && dim <= kPer * kBlock)
+  if (y && post && hc == 4 && dim == 3072 && n >= 1024)
+    HcApplyNormFast<4, kPer, true><<<dim3(1, n), kBlock, 0, stream>>>(
+        h, partial, scale, base, nullptr, out, out_norm, post, dim, eps, hc_eps,
+        magnitude, oh);
+  else if (hc == 4 && dim <= kPer * kBlock)
     HcApplyNormFast<4, kPer><<<dim3(1, n), kBlock, 0, stream>>>(
         h, partial, scale, base, nullptr, out, out_norm, post, dim, eps, hc_eps,
         magnitude, oh);
@@ -4348,10 +4379,18 @@ int hy4_gemv_q8_0_pair_strided(const void* w1, const void* w2, const float* x,
     else if (n <= 4)
       GemvQ8_0PairRows<kWaves, 4>
           <<<dim3(m / 32, 2, 1), threads, 0, stream>>>(p1, p2, x, y, m, k, n);
-    else
-      GemvQ8_0PairRows<kWaves, 8>
-          <<<dim3(m / 32, 2, (n + 7) / 8), threads, 0, stream>>>(p1, p2, x, y,
-                                                                 m, k, n);
+    else {
+      // Each Z block handles one token tile. Keep even very long passes within
+      // the grid limit and advance the two interleaved output rows together.
+      constexpr uint32_t kLaunchTokens = 65535 * kMaxTok;
+      for (uint32_t t0 = 0; t0 < n;) {
+        const uint32_t nt = n - t0 < kLaunchTokens ? n - t0 : kLaunchTokens;
+        const dim3 grid(m / 32, 2, (nt + kMaxTok - 1) / kMaxTok);
+        GemvQ8_0PairRows<kWaves, kMaxTok><<<grid, threads, 0, stream>>>(
+            p1, p2, x + (uint64_t)t0 * k, y + (uint64_t)t0 * 2 * m, m, k, nt);
+        t0 += nt;
+      }
+    }
   };
   if (nb <= 4)
     launch_pair.template operator()<4>();
@@ -4857,20 +4896,9 @@ int hy4_dequant_q8_0(const void* src, uint64_t blocks, float* out, hipStream_t s
   return Status();
 }
 
-int hy4_q8_0_split(const void* src, uint64_t blocks, uint16_t* q, float* d,
-                   hipStream_t stream) {
-  if (blocks == 0)
-    return 0;
-  const uint64_t count = blocks * 32;
-  Q8_0Split<<<(unsigned)((count + 255) / 256), 256, 0, stream>>>(
-      static_cast<const uint8_t*>(src), blocks, reinterpret_cast<_Float16*>(q),
-      d);
-  return Status();
-}
-
-int hy4_mla_absorb(const uint16_t* wq, const float* wd, const float* q,
-                   uint16_t* out, uint32_t n, uint32_t heads, uint32_t nope,
-                   uint32_t n_rot, uint32_t kv_lora, hipStream_t stream) {
+int hy4_mla_absorb(const void* wk_b, const float* q, uint16_t* out, uint32_t n,
+                   uint32_t heads, uint32_t nope, uint32_t n_rot,
+                   uint32_t kv_lora, hipStream_t stream) {
   if (kv_lora != kAbsOut || nope % 32 != 0 || nope == 0 || nope > kAbsMaxK ||
       n_rot % 8 != 0 || n_rot > 128)
     return 1;
@@ -4878,16 +4906,15 @@ int hy4_mla_absorb(const uint16_t* wq, const float* wd, const float* q,
     return 0;
   MlaAbsorb<false>
       <<<dim3(heads, (n + kAbsTok - 1) / kAbsTok), 512, 0, stream>>>(
-          reinterpret_cast<const _Float16*>(wq), wd, q, nullptr, nullptr, 0.0f,
+          static_cast<const BlockQ8_0*>(wk_b), q, nullptr, nullptr, 0.0f,
           reinterpret_cast<_Float16*>(out), n, heads, nope, n_rot);
   return Status();
 }
 
-int hy4_mla_absorb_rope(const uint16_t* wq, const float* wd, const float* q,
-                        const int32_t* pos, const int32_t* pos_hw, float base,
-                        uint16_t* out, uint32_t n, uint32_t heads,
-                        uint32_t nope, uint32_t n_rot, uint32_t kv_lora,
-                        hipStream_t stream) {
+int hy4_mla_absorb_rope(const void* wk_b, const float* q, const int32_t* pos,
+                        const int32_t* pos_hw, float base, uint16_t* out,
+                        uint32_t n, uint32_t heads, uint32_t nope,
+                        uint32_t n_rot, uint32_t kv_lora, hipStream_t stream) {
   if (kv_lora != kAbsOut || nope % 32 != 0 || nope == 0 || nope > kAbsMaxK ||
       n_rot % 8 != 0 || n_rot > 128 || !pos ||
       (pos_hw != nullptr && n_rot != 64))
@@ -4895,7 +4922,7 @@ int hy4_mla_absorb_rope(const uint16_t* wq, const float* wd, const float* q,
   if (n == 0 || heads == 0)
     return 0;
   MlaAbsorb<true><<<dim3(heads, (n + kAbsTok - 1) / kAbsTok), 512, 0, stream>>>(
-      reinterpret_cast<const _Float16*>(wq), wd, q, pos, pos_hw, base,
+      static_cast<const BlockQ8_0*>(wk_b), q, pos, pos_hw, base,
       reinterpret_cast<_Float16*>(out), n, heads, nope, n_rot);
   return Status();
 }
@@ -4945,9 +4972,11 @@ int hy4_sgemm_nt_bf16(const float* x, const uint16_t* w, float* y, uint32_t n,
     return 0;
   if (k % kSgK != 0)
     return 1;
-  SgemmNt<uint16_t>
-      <<<dim3((m + kSgRows - 1) / kSgRows, (n + kSgTok - 1) / kSgTok), 256, 0,
-         stream>>>(x, w, y, n, m, k);
+  const dim3 grid((m + kSgRows - 1) / kSgRows, (n + kSgTok - 1) / kSgTok);
+  if (m == 512 && k == 3072 && (uintptr_t)w % 16 == 0)
+    SgemmNt<uint16_t, true><<<grid, 256, 0, stream>>>(x, w, y, n, m, k);
+  else
+    SgemmNt<uint16_t><<<grid, 256, 0, stream>>>(x, w, y, n, m, k);
   return Status();
 }
 

@@ -274,6 +274,36 @@ std::unique_ptr<Model> Model::Load(const std::string& trunk_path,
       return nullptr;
     }
   }
+  // Only the resident copies change. Both decode and prefill consume the
+  // same panels; mixed gate/up formats and the draft keep their GGUF layout.
+  if (c.n_latent == HY4_PANEL_COLS && c.n_ff_exp == HY4_PANEL_COLS &&
+      c.n_expert == 512) {
+    for (auto& l : w.layers) {
+      const auto& shape = l.gate_exps.dims;
+      if (l.gate_exps.type != HY4_TYPE_Q4_K ||
+          l.up_exps.type != HY4_TYPE_Q4_K ||
+          (l.down_exps.type != HY4_TYPE_Q4_K &&
+           l.down_exps.type != HY4_TYPE_Q6_K) ||
+          shape.size() != 3 || shape[0] != c.n_latent ||
+          shape[1] != c.n_ff_exp || shape[2] != c.n_expert ||
+          l.up_exps.dims != shape || l.down_exps.dims != shape)
+        continue;
+      for (auto* t : {&l.gate_exps, &l.up_exps, &l.down_exps}) {
+        if (t->type == HY4_TYPE_Q4_K) {
+          if (hy4_pack_q4_experts(const_cast<void*>(t->data),
+                                  c.n_expert * c.n_ff_exp, m->stream_) != 0) {
+            *error = "hy4: expert panel conversion failed";
+            return nullptr;
+          }
+          t->type = HY4_TYPE_Q4_PANEL;
+        }
+      }
+    }
+    if (hipStreamSynchronize(m->stream_) != hipSuccess) {
+      *error = "hy4: expert panel upload failed";
+      return nullptr;
+    }
+  }
   if (!m->AllocScratch(error)) return nullptr;
   std::fprintf(stderr, "hy4: %.2f GiB resident\n", m->resident_bytes_ / 1073741824.0);
   return m;

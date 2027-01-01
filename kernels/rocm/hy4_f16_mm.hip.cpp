@@ -94,16 +94,20 @@ struct Q4K {
   static constexpr int kBlockBytes = 144;
   static constexpr bool kWide = false;
   using Lane = Q4Lane;
-  static __device__ __forceinline__ Lane load(const uint8_t* b, int h) {
+  static __device__ __forceinline__ Lane load_parts(const uint8_t* b,
+                                                    const uint8_t* qs, int h) {
     Lane q;
     q.head = *reinterpret_cast<const u32x4*>(b);
 #pragma unroll
     for (int pair = 0; pair < 4; ++pair)
 #pragma unroll
       for (int part = 0; part < 2; ++part)
-        q.qs[pair][part] = *reinterpret_cast<const uint2*>(b + 16 + 32 * pair +
-                                                           16 * part + 8 * h);
+        q.qs[pair][part] =
+            *reinterpret_cast<const uint2*>(qs + 32 * pair + 16 * part + 8 * h);
     return q;
+  }
+  static __device__ __forceinline__ Lane load(const uint8_t* b, int h) {
+    return load_parts(b, b + 16, h);
   }
   static __device__ __forceinline__ uint32_t affine(const Lane& q, int j) {
     return k_affine(q.head, j);
@@ -124,6 +128,14 @@ struct Q4K {
     for (int i = 0; i < 4; ++i)
       out[i] = __builtin_bit_cast(
           uint32_t, (__builtin_bit_cast(half2_t, p[i]) + magic) * scale + bias);
+  }
+};
+
+struct Q4Panel : Q4K {
+  static constexpr int kBlockBytes = HY4_PANEL_ROWS * Q4K::kBlockBytes;
+  static __device__ __forceinline__ Lane load(const uint8_t* b, int h) {
+    const int row = threadIdx.x % HY4_PANEL_ROWS;
+    return load_parts(b + row * 16, b + HY4_PANEL_ROWS * 16 + row * 128, h);
   }
 };
 
@@ -423,8 +435,7 @@ __device__ __forceinline__ void regw_q8_tile(const uint8_t* __restrict__ w,
   }
   u32x4 xv[kUnits];
   const auto load_x = [&](int stage) {
-    const RegWUniformBase base(
-        x + static_cast<uint64_t>(min(stage, stages - 1)) * kStage);
+    const RegWUniformBase base(x + static_cast<uint64_t>(stage) * kStage);
 #pragma unroll
     for (int p = 0; p < kUnits; ++p)
       xv[p] = base.Load<u32x4>(x_offset[p]);
@@ -437,8 +448,7 @@ __device__ __forceinline__ void regw_q8_tile(const uint8_t* __restrict__ w,
 
   uint32_t w_off = row * (uint32_t)(num_kb * 34);
   const auto load_w = [&](int kb, RegWQ8Block& b) {
-    const int kbc = min(kb, num_kb - 1);
-    const RegWUniformBase p(w + static_cast<uint64_t>(kbc) * 34);
+    const RegWUniformBase p(w + static_cast<uint64_t>(kb) * 34);
     b.d = p.Load<uint16_t>(w_off);
     b.q[0] = p.Load<u32x4>(w_off, 2);
     b.q[1] = p.Load<u32x4>(w_off, 18);
@@ -483,7 +493,7 @@ __device__ __forceinline__ void regw_q8_tile(const uint8_t* __restrict__ w,
   load_x(0);
   stage_x(0);
   asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
-  for (int stage = 0; stage < stages; ++stage) {
+  for (int stage = 0; stage + 1 < stages; ++stage) {
     load_x(stage + 1);
     multiply(stage & 1, 0, b0);
     load_w(2 * stage + 2, b0);
@@ -492,6 +502,9 @@ __device__ __forceinline__ void regw_q8_tile(const uint8_t* __restrict__ w,
     stage_x((stage + 1) & 1);
     asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
   }
+  // The final stage has no successor to prefetch or publish to LDS.
+  multiply((stages - 1) & 1, 0, b0);
+  multiply((stages - 1) & 1, 1, b1);
 
 #pragma unroll
   for (int j = 0; j < 2; ++j) {
@@ -919,7 +932,7 @@ struct DenseChunks {
  * each with the activations it rereads (DS41's measured rule). The order does
  * not change any result. */
 DenseChunks dense_chunks(uint64_t block_bytes, uint64_t tile_bytes,
-                         uint32_t blocks, uint32_t tiles) {
+                         uint32_t blocks, uint32_t tiles, bool regw) {
   constexpr uint64_t kCache = 32ull << 20, kRowChunk = 5ull << 20,
                      kTileChunk = 12ull << 20;
   const uint64_t weights = block_bytes * blocks;
@@ -931,7 +944,9 @@ DenseChunks dense_chunks(uint64_t block_bytes, uint64_t tile_bytes,
     return {blocks, 1};
   if (tile_bytes * tiles <= kCache / 4 && block_bytes * 8 <= kRowChunk)
     return {fit(kRowChunk, block_bytes, blocks), tiles};
-  if (weights >= 2 * kCache)
+  // RegW also benefits between one and two cache sizes: the 51 MiB Q8
+  // attention gate otherwise streams the entire matrix for each token tile.
+  if (regw || weights >= 2 * kCache)
     return {fit(kRowChunk, block_bytes, blocks),
             fit(kTileChunk, tile_bytes, tiles)};
   return {blocks, 1};
@@ -1048,8 +1063,9 @@ int dense_launch(const DenseArgs& a, hipStream_t stream) {
       (uint64_t)a.n * a.k * 2 < (1ull << 32);
   if (full) {
     const uint64_t row_bytes = (uint64_t)a.k / 256 * F::kBlockBytes;
-    const DenseChunks c = dense_chunks(
-        kRows * row_bytes, (uint64_t)kTile * a.k * sizeof(X), blocks, full);
+    const DenseChunks c =
+        dense_chunks(kRows * row_bytes, (uint64_t)kTile * a.k * sizeof(X),
+                     blocks, full, use_regw);
     if constexpr (std::is_same_v<F, Q8> && sizeof(X) == 2) {
       if (use_regw) {
         regw_q8_kernel<true, 8, Y>
@@ -1124,8 +1140,8 @@ int dense_io(const DenseArgs& a, uint32_t io, hipStream_t stream) {
 }
 
 int dense_run(int type, const DenseArgs& a, uint32_t io, hipStream_t stream) {
-  if (a.m == 0 || a.m % 16 != 0 || a.m2 % 16 != 0 || a.k % 256 != 0 ||
-      a.n == 0 || a.groups == 0 || (a.m2 && a.groups != 1) ||
+  if (a.m == 0 || a.m % 16 != 0 || a.m2 % 16 != 0 || a.k == 0 ||
+      a.k % 256 != 0 || a.n == 0 || a.groups == 0 || (a.m2 && a.groups != 1) ||
       (io & ~(HY4_F16_X_HALF | HY4_F16_OUT_HALF)))
     return 1;
   switch (type) {
@@ -1185,7 +1201,8 @@ __global__ __launch_bounds__(kThreads) void routed_f16_kernel(
   const int mat = kPair ? wave / 8 : 0;
   const uint32_t row0 =
       kPair ? blockIdx.x * 128 + (wave % 8) * 16 : blockIdx.x * 256 + wave * 16;
-  const uint32_t row = min(row0 + lane % 16, m - 1);
+  const uint32_t row = min(row0 + lane % 16, m - 1) /
+                       (std::is_same_v<F, Q4Panel> ? HY4_PANEL_ROWS : 1);
   const uint64_t row_bytes0 = (uint64_t)k / 256 * F::kBlockBytes;
   const uint64_t row_bytes1 = (uint64_t)k / 256 * FUp::kBlockBytes;
   const uint8_t* wr =
@@ -1716,6 +1733,12 @@ int hy4_f16_routed_mixed(int type, const void* w, uint64_t expert_bytes,
         return routed_launch<Q8, Q8>(w, expert_bytes, w_up, up_expert_bytes, x,
                                      x_div, rows, bounds, tiles, n_tiles,
                                      route_w, limit, y, m, k, stream);
+      case HY4_TYPE_Q4_PANEL:
+        if (k != HY4_PANEL_COLS)
+          return 1;
+        return routed_launch<Q4Panel, Q4Panel>(
+            w, expert_bytes, w_up, up_expert_bytes, x, x_div, rows, bounds,
+            tiles, n_tiles, route_w, limit, y, m, k, stream);
       case HY4_TYPE_Q4_K:
         return routed_launch<Q4K, Q4K>(w, expert_bytes, w_up, up_expert_bytes,
                                        x, x_div, rows, bounds, tiles, n_tiles,

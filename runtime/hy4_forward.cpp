@@ -72,9 +72,9 @@ bool HostAlloc(T** p, std::size_t count, std::vector<void*>* owned) {
 // Bytes of one expert's [dims[1]][dims[0]] matrix of a 3-D expert tensor.
 std::uint64_t ExpertBytes(const Tensor& w) {
   const std::uint64_t block = w.type == HY4_TYPE_Q8_0   ? 34
-                              : w.type == HY4_TYPE_Q4_K ? 144
                               : w.type == HY4_TYPE_Q5_K ? 176
-                                                        : 210;
+                              : w.type == HY4_TYPE_Q6_K ? 210
+                                                        : 144;
   const std::uint64_t values = w.type == HY4_TYPE_Q8_0 ? 32 : 256;
   return w.dims[0] * w.dims[1] / values * block;
 }
@@ -369,6 +369,19 @@ bool Model::AllocScratchRows(Scratch& s, std::uint32_t n,
         std::size_t{c.n_ff_dense} * rows,
         std::size_t{c.n_expert_used} * rows * std::max(c.n_ff_exp, c.n_latent));
   };
+  auto ffn_b = [&](std::size_t rows) {
+    return std::max({ffn(rows), rows * hmax * std::max(c.head_k, c.head_v),
+                     rows * cols * c.engram_dim});
+  };
+  s.ffn_b_resident = ffn_b(resident);
+  s.ffn_b_capacity = ffn_b(n);
+  // Dev counts floats. Batched attention stores two binary16 values per
+  // float; the separate decode scratch holds full-precision values.
+  const bool decode = &s == decode_scratch_.get();
+  auto attention = [&](std::size_t rows, std::uint32_t width) {
+    const std::size_t count = rows * hmax * width;
+    return decode ? count : (count + 1) / 2;
+  };
   auto plan = [&](std::size_t rows) {
     const std::size_t slots = std::size_t{c.n_expert_used} * rows;
     return std::max<std::size_t>(
@@ -432,63 +445,43 @@ bool Model::AllocScratchRows(Scratch& s, std::uint32_t n,
                  std::size_t{modules} * n * cols * c.engram_dim, owned)) &&
       HostAlloc(&s.engram_valid_host, std::size_t{modules} * n * cols, owned) &&
       HostAlloc(&s.engram_any_host, std::size_t{modules} * n, owned) &&
-      (engram_exl3_k_ > 0 || Dev(&s.engram_rows,
-                                 [&](std::size_t n) {
-                                   return std::size_t{modules} * n * cols *
-                                          engram_row_bytes;
-                                 })) &&
-      (engram_exl3_k_ == 0 || Dev(&s.engram_f32_rows,
-                                  [&](std::size_t n) {
-                                    return std::size_t{modules} * n * cols *
-                                           c.engram_dim;
-                                  })) &&
-      Dev(&s.engram_valid,
-          [&](std::size_t n) { return std::size_t{modules} * n * cols; }) &&
-      Dev(&s.engram_any,
-          [&](std::size_t n) { return std::size_t{modules} * n; }) &&
-      Dev(&s.engram_normed,
-          [&](std::size_t n) {
-            return std::size_t{n} * cols * c.engram_dim;
-          }) &&
-      Dev(&s.engram_kv,
-          [&](std::size_t n) {
-            return std::size_t{n} * (c.hc + 1) * c.n_embd;
-          }) &&
       Dev(&s.h,
           [&](std::size_t n) { return std::size_t{n} * c.hc * c.n_embd; }) &&
       Dev(&s.post, [&](std::size_t n) { return std::size_t{n} * c.hc; }) &&
-      Dev(&s.x, [&](std::size_t n) { return std::size_t{n} * c.n_embd; }) &&
-      Dev(&s.cur, [&](std::size_t n) { return std::size_t{n} * c.n_embd; }) &&
+      Dev(&s.x,
+          [&](std::size_t n) {
+            return n * std::max({c.n_embd, c.idx_top_k, c.q_lora});
+          }) &&
+      Dev(&s.cur,
+          [&](std::size_t n) {
+            const std::size_t row = engram_exl3_k_
+                                        ? c.engram_dim * sizeof(float)
+                                        : engram_row_bytes;
+            return n * std::max<std::size_t>(c.n_embd,
+                                             (cols * row + 3) / 4 + cols + 1);
+          }) &&
       Dev(&s.cur_half,
           [&](std::size_t n) { return std::size_t{n} * c.n_embd; }) &&
-      Dev(&s.y, [&](std::size_t n) { return std::size_t{n} * c.n_embd; }) &&
-      Dev(&s.qr, [&](std::size_t n) { return std::size_t{n} * c.q_lora; }) &&
-      Dev(&s.qr_half,
-          [&](std::size_t n) { return std::size_t{n} * c.q_lora; }) &&
-      Dev(&s.q,
-          [&](std::size_t n) { return std::size_t{n} * hmax * c.head_k; }) &&
-      Dev(&s.kva, [&](std::size_t n) { return std::size_t{n} * dk; }) &&
-      Dev(&s.qfull,
-          [&](std::size_t n) { return std::size_t{n} * hmax * dk; }) &&
-      Dev(&s.att,
-          [&](std::size_t n) { return std::size_t{n} * hmax * c.kv_lora; }) &&
-      Dev(&s.attv,
-          [&](std::size_t n) { return std::size_t{n} * hmax * c.head_v; }) &&
-      Dev(&s.gate,
-          [&](std::size_t n) { return std::size_t{n} * hmax * c.head_v; }) &&
-      Dev(&s.ik, [&](std::size_t n) { return std::size_t{n} * c.idx_dim; }) &&
-      Dev(&s.ivg,
-          [&](std::size_t n) { return std::size_t{n} * 2 * c.idx_dim; }) &&
+      Dev(&s.y,
+          [&](std::size_t n) {
+            return n * std::max(c.n_embd, dk + 3 * c.idx_dim + c.idx_heads +
+                                              (c.q_lora + 1) / 2);
+          }) &&
       Dev(&s.iq,
           [&](std::size_t n) {
-            return std::size_t{n} * c.idx_heads * c.idx_dim;
+            return n * std::max<std::size_t>(
+                           std::size_t{c.idx_heads} * c.idx_dim, c.n_latent);
           }) &&
-      Dev(&s.iw, [&](std::size_t n) { return std::size_t{n} * c.idx_heads; }) &&
-      Dev(&s.ffn_a, [&](std::size_t n) { return ffn(n); }) &&
-      Dev(&s.ffn_b, [&](std::size_t n) { return ffn(n); }) &&
-      Dev(&s.ffn_c, [&](std::size_t n) { return ffn(n); }) &&
-      Dev(&s.latent,
-          [&](std::size_t n) { return std::size_t{n} * c.n_latent; }) &&
+      Dev(&s.ffn_a,
+          [&](std::size_t n) {
+            return std::max(
+                {ffn(n), attention(n, c.kv_lora), n * (c.hc + 1) * c.n_embd});
+          }) &&
+      Dev(&s.ffn_b, ffn_b) &&
+      Dev(&s.ffn_c,
+          [&](std::size_t n) {
+            return std::max(ffn(n), attention(n, std::max(dk, c.head_v)));
+          }) &&
       Dev(&s.logits_r,
           [&](std::size_t n) { return std::size_t{n} * c.n_expert; }) &&
       Dev(&s.ids,
@@ -498,17 +491,48 @@ bool Model::AllocScratchRows(Scratch& s, std::uint32_t n,
       HostAlloc(&s.route_plan_host, plan(n), owned) &&
       Dev(&s.route_w,
           [&](std::size_t n) { return std::size_t{n} * c.n_expert_used; }) &&
-      Dev(&s.moe, [&](std::size_t n) { return std::size_t{n} * c.n_latent; }) &&
-      Dev(&s.shared,
-          [&](std::size_t n) { return std::size_t{n} * c.n_embd; }) &&
-      Dev(&s.logits,
-          [&](std::size_t n) {
-            return std::min<std::size_t>(n, kVecMax) * c.n_vocab;
-          }) &&
-      HostAlloc(&s.host_h, std::size_t{n} * c.hc * c.n_embd, owned);
+      Dev(&s.logits, [&](std::size_t n) {
+        return std::min<std::size_t>(n, kVecMax) * c.n_vocab;
+      });
+  // Engram precedes attention. After query absorption, the indexer can
+  // use A and B while qfull stays live in C. Attend finishes all parts
+  // before the gate and value projection, then the FFN owns all three.
+  s.engram_kv = s.att = s.ffn_a;
+  s.engram_normed = s.q = s.gate = s.ffn_b;
+  s.qfull = s.attv = s.ffn_c;
+  // The indexer finishes before routing. All routed experts finish
+  // reading their latent input before their outputs are reduced.
+  s.latent = s.moe = s.iq;
   s.attn_work_floats = hy4_mla_attention_work(kVecMax, hmax, c.idx_top_k);
   return ok &&
          Dev(&s.attn_work, [&](std::size_t) { return s.attn_work_floats; });
+}
+
+std::uint32_t EngramMemo::Acquire(const std::uint64_t* ids, bool* hit) {
+  std::uint32_t oldest = 0;
+  for (std::uint32_t i = 0; i < kSlots; ++i) {
+    if (age[i] && keys[i][0] == ids[0] &&
+        std::memcmp(keys[i], ids, sizeof(keys[i])) == 0) {
+      *hit = true;
+      return i;
+    }
+    if (age[i] < age[oldest])
+      oldest = i;
+  }
+  // A later gather, kernel or stream wait can still fail.
+  age[oldest] = 0;
+  *hit = false;
+  return oldest;
+}
+
+void EngramMemo::Commit(std::uint32_t slot, const std::uint64_t* ids) {
+  const auto previous = age[slot];
+  if (!previous)
+    std::memcpy(keys[slot], ids, sizeof(keys[slot]));
+  for (auto& rank : age)
+    if (rank > previous)
+      --rank;
+  age[slot] = kSlots;
 }
 
 bool Model::AllocScratch(std::string* error) {
@@ -535,6 +559,18 @@ bool Model::AllocScratch(std::string* error) {
                         arena_.get()) ||
       !AllocScratchRows(*decode_scratch_, kVecMax))
     return Fail(error, "hy4: scratch allocation failed");
+  // The prompt always uses hy4_mla_prefill, even for one token. Its decode
+  // workspace stays backed and idle across yields; the actual decode MLA
+  // has separate storage. An unsupported model keeps the uncached path.
+  if (engram_type_ == HY4_TYPE_F8_E4M3 && !engram_exl3_k_ && config_.hc == 4 &&
+      config_.n_embd == 3072 && config_.engram_dim == 96 &&
+      config_.engram_layers.size() == EngramMemo::kModules &&
+      config_.EngramCols() == EngramMemo::kCols &&
+      scratch_->attn_work_floats >= EngramMemo::kFloats &&
+      std::ranges::all_of(config_.engram_layers, [&](auto il) {
+        return weights_.layers[il].engram_kv.type == HY4_TYPE_Q8_0;
+      }))
+    decode_scratch_->engram_memo = std::make_unique<EngramMemo>();
   if (arena_)
     std::fprintf(stderr,
                  "hy4: prompt scratch for %u-row passes, %.2f GiB beyond %u "
@@ -631,21 +667,6 @@ bool Model::AllocScratch(std::string* error) {
   }
   sample_scratch_ = sample_scratch;
   sample_out_host_ = sample_out;
-  for (Layer& l : weights_.layers) {
-    const std::uint64_t blocks =
-        l.wk_b.dims[0] * l.wk_b.dims[1] * l.wk_b.dims[2] / 32;
-    std::uint16_t* q = nullptr;
-    float* d = nullptr;
-    if (!DeviceAlloc(&q, blocks * 32, owned) ||
-        !DeviceAlloc(&d, blocks, owned) ||
-        hy4_q8_0_split(l.wk_b.data, blocks, q, d, stream_) != 0) {
-      return Fail(error, "hy4: wk_b split failed");
-    }
-    l.wk_b_q = q;
-    l.wk_b_d = d;
-  }
-  if (hipStreamSynchronize(stream_) != hipSuccess)
-    return Fail(error, "hy4: wk_b split failed");
   return RouterToBf16(error) && BuildHeadScreen(error);
 }
 
@@ -714,11 +735,11 @@ bool Model::RouterToBf16(std::string* error) {
     if (!w || w.type != HY4_TYPE_F32)
       continue;
     const std::uint64_t count = w.dims[0] * w.dims[1];
-    if (count > tmp_count) {
+    if (count != tmp_count) {
       if (tmp)
         (void)hipFree(tmp);
       tmp = nullptr;
-      if (hipMalloc(&tmp, count * sizeof(std::uint16_t)) != hipSuccess)
+      if (gufo::hip::AllocateDevice(&tmp, count * sizeof(*tmp)) != hipSuccess)
         return Fail(error, "hy4: router conversion failed");
       tmp_count = count;
     }
@@ -731,12 +752,18 @@ bool Model::RouterToBf16(std::string* error) {
       return Fail(error, "hy4: router conversion failed");
     if (flag)
       continue;
-    // The BF16 rows take the first half of the tensor's own allocation.
-    if (hipMemcpyAsync(const_cast<void*>(w.data), tmp,
-                       count * sizeof(std::uint16_t), hipMemcpyDeviceToDevice,
-                       stream_) != hipSuccess)
-      return Fail(error, "hy4: router conversion failed");
+    // Keep the verified conversion instead of copying it back into an
+    // allocation twice its size. An inexact router retains its F32 owner.
+    const auto owner =
+        std::find(allocations_.begin(), allocations_.end(), w.data);
+    if (owner == allocations_.end() || hipFree(*owner) != hipSuccess)
+      return Fail(error, "hy4: router replacement failed");
+    *owner = tmp;
+    w.data = tmp;
     w.type = HY4_TYPE_BF16;
+    resident_bytes_ -= count * (sizeof(float) - sizeof(*tmp));
+    tmp = nullptr;
+    tmp_count = 0;
     ++converted;
   }
   if (hipStreamSynchronize(stream_) != hipSuccess)
@@ -784,10 +811,7 @@ mem::StateDeclaration Model::DeclareSessionState(
                          c.kpool);
     }
   }
-  const std::uint32_t top_pools = c.idx_top_k / c.kpool - 1;
-  (void)decl.Fixed(std::size_t{kScoreRows} * pools * sizeof(float));
-  (void)decl.Fixed(std::size_t{max_chunk_} * (top_pools + 1) * c.kpool *
-                   sizeof(std::int32_t));
+  (void)decl.Fixed(std::size_t{kVecMax} * pools * sizeof(float));
   return decl;
 }
 
@@ -840,7 +864,6 @@ std::unique_ptr<Session> Model::CreateSession(std::uint32_t max_context,
     }
   }
   s->score_ = st.data<float>(id++);
-  s->sel_ = st.data<std::int32_t>(id++);
   return s;
 }
 
@@ -1127,24 +1150,26 @@ bool Session::Step(std::span<const std::int32_t> tokens, std::string* error) {
   return Pass(std::span(&part, 1), error);
 }
 
-bool Session::Verify(std::span<const std::int32_t> tokens, std::string* error) {
+bool Session::Verify(std::span<const std::int32_t> tokens, std::string* error,
+                     bool host_logits) {
   if (tokens.empty() || tokens.size() > kTapRows)
     return Fail(error, "hy4: verify takes 1 to 16 tokens");
   prompt_pass_ = false;
   pass_pos0_ = Position();
   tap_ready_ = false;
-  const PassPart part{this, tokens, &pass_logits_, true, true};
+  const PassPart part{this, tokens, &pass_logits_, true, !host_logits};
   return Pass(std::span(&part, 1), error);
 }
 
 bool Session::DecodeBatch(std::span<Session* const> sessions,
                           std::span<const std::span<const std::int32_t>> tokens,
-                          std::string* error) {
+                          std::string* error, bool host_logits) {
   if (sessions.size() != tokens.size() || sessions.empty())
     return Fail(error, "hy4: invalid decode batch");
   if (sessions.size() == 1) {
-    return tokens[0].size() == 1 ? sessions[0]->Step(tokens[0], error)
-                                 : sessions[0]->Verify(tokens[0], error);
+    return tokens[0].size() == 1
+               ? sessions[0]->Step(tokens[0], error)
+               : sessions[0]->Verify(tokens[0], error, host_logits);
   }
   std::vector<PassPart> parts;
   for (std::size_t i = 0; i < sessions.size(); ++i) {
@@ -1460,6 +1485,24 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
   // Batched passes also keep cur in binary16 for the FP16 kernels.
   s.batched = n > Model::kVecMax || prompt;
   const bool batched = s.batched;
+  // HC finishes reading y before projection. All these temporaries die
+  // before WO writes y. QR also dies before the selection is put in x;
+  // the shared FFN output is joined before the following HC boundary.
+  s.qr = s.shared = s.x;
+  s.kva = s.y;
+  s.ik = s.kva + std::size_t{n} * (c.kv_lora + c.n_rot);
+  s.ivg = s.ik + std::size_t{n} * c.idx_dim;
+  s.iw = s.ivg + std::size_t{n} * 2 * c.idx_dim;
+  s.qr_half =
+      reinterpret_cast<std::uint16_t*>(s.iw + std::size_t{n} * c.idx_heads);
+  // Host gathers overlap, not their consumers on st. HC writes the
+  // normalized rows only after this layer's Engram application.
+  if (!c.engram_layers.empty()) {
+    s.engram_valid = s.cur;
+    s.engram_any = s.cur + std::size_t{n} * c.EngramCols();
+    s.engram_f32_rows = s.engram_any + n;
+    s.engram_rows = reinterpret_cast<std::uint8_t*>(s.engram_f32_rows);
+  }
   for (const Rows& part : rows) {
     part.session->scratch_ = &s;
     if (part.n == 0)
@@ -1528,6 +1571,14 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
         std::span(engram_ids).subspan(at, std::size_t{n} * cols),
         s.engram_host + at * engram_row_bytes, !prompt));
   }
+  auto* memo = s.engram_memo.get();
+  if (memo && (n != 1 || parts.size() != 1 || !first.image_copies_.empty() ||
+               !std::all_of(s.engram_valid_host,
+                            s.engram_valid_host + engram_ids.size(),
+                            [](float valid) { return valid == 1.0f; })))
+    memo = nullptr;
+  bool memo_hit = false;
+  const auto memo_slot = memo ? memo->Acquire(engram_ids.data(), &memo_hit) : 0;
   const auto engram_ready = [&](std::uint32_t e) -> hipError_t {
     const auto g0 = std::chrono::steady_clock::now();
     const bool read = m.Engram().Wait(*gathers[e]);
@@ -1560,23 +1611,22 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
                               c.engram_dim, b, dst + idx * c.engram_dim);
         }
       }
-      rc = hipMemcpyAsync(s.engram_f32_rows + rows * c.engram_dim, dst,
+      rc = hipMemcpyAsync(s.engram_f32_rows, dst,
                           std::size_t{n} * cols * c.engram_dim * sizeof(float),
                           hipMemcpyHostToDevice, st);
     } else {
       const std::uint32_t row_bytes =
           m.engram_row_bytes_ ? m.engram_row_bytes_ : c.engram_dim;
-      rc = hipMemcpyAsync(
-          s.engram_rows + rows * row_bytes, s.engram_host + rows * row_bytes,
-          std::size_t{n} * cols * row_bytes, hipMemcpyHostToDevice, st);
+      rc = hipMemcpyAsync(s.engram_rows, s.engram_host + rows * row_bytes,
+                          std::size_t{n} * cols * row_bytes,
+                          hipMemcpyHostToDevice, st);
     }
     if (rc == hipSuccess)
-      rc = hipMemcpyAsync(s.engram_valid + rows, s.engram_valid_host + rows,
+      rc = hipMemcpyAsync(s.engram_valid, s.engram_valid_host + rows,
                           std::size_t{n} * cols * sizeof(float),
                           hipMemcpyHostToDevice, st);
     if (rc == hipSuccess)
-      rc = hipMemcpyAsync(s.engram_any + std::size_t{e} * n,
-                          s.engram_any_host + std::size_t{e} * n,
+      rc = hipMemcpyAsync(s.engram_any, s.engram_any_host + std::size_t{e} * n,
                           std::size_t{n} * sizeof(float), hipMemcpyHostToDevice,
                           st);
     return rc;
@@ -1646,33 +1696,36 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
       HY4_CHECK(apply_post());
     if (e >= 0) {
       HY4_CHECK(engram_ready(static_cast<std::uint32_t>(e)));
-      const std::uint32_t width = cols * c.engram_dim;
-      if (m.engram_exl3_k_ > 0) {
-        HY4_CHECK(
-            hy4_engram_rows_f32(s.engram_f32_rows + std::size_t(e) * n * width,
-                                s.engram_valid + std::size_t(e) * n * cols,
-                                l.engram_lookup_norm.f32(), s.engram_normed, n,
-                                cols, c.engram_dim, kEngramEps, st));
-      } else if (m.engram_type_ == HY4_TYPE_Q5_0) {
-        const std::size_t row_stride = std::size_t(cols) * m.engram_row_bytes_;
-        HY4_CHECK(hy4_engram_rows_q5_0(
-            s.engram_rows + std::size_t(e) * n * row_stride,
-            s.engram_valid + std::size_t(e) * n * cols,
-            l.engram_lookup_norm.f32(), s.engram_normed, n, cols, c.engram_dim,
-            kEngramEps, st));
-      } else {
-        HY4_CHECK(hy4_engram_rows(s.engram_rows + std::size_t(e) * n * width,
-                                  s.engram_valid + std::size_t(e) * n * cols,
-                                  l.engram_lookup_norm.f32(), s.engram_normed,
-                                  n, cols, c.engram_dim, kEngramEps, st));
+      float* projected = s.engram_kv;
+      if (memo)
+        projected = m.scratch_->attn_work +
+                    (memo_slot * EngramMemo::kModules + e) * EngramMemo::kWidth;
+      if (!memo_hit) {
+        const std::uint32_t width = cols * c.engram_dim;
+        if (m.engram_exl3_k_ > 0) {
+          HY4_CHECK(hy4_engram_rows_f32(
+              s.engram_f32_rows, s.engram_valid, l.engram_lookup_norm.f32(),
+              s.engram_normed, n, cols, c.engram_dim, kEngramEps, st));
+        } else if (m.engram_type_ == HY4_TYPE_Q5_0) {
+          HY4_CHECK(hy4_engram_rows_q5_0(
+              s.engram_rows, s.engram_valid, l.engram_lookup_norm.f32(),
+              s.engram_normed, n, cols, c.engram_dim, kEngramEps, st));
+        } else {
+          HY4_CHECK(hy4_engram_rows(s.engram_rows, s.engram_valid,
+                                    l.engram_lookup_norm.f32(), s.engram_normed,
+                                    n, cols, c.engram_dim, kEngramEps, st));
+        }
+        if (!MatVec(l.engram_kv, s.engram_normed, projected,
+                    (c.hc + 1) * c.n_embd, width, n, ex, error)) {
+          return false;
+        }
+        HY4_CHECK(hy4_add_bias_rows(projected, l.engram_kv_b.f32(), n, c.hc + 1,
+                                    c.n_embd, st));
       }
-      if (!MatVec(l.engram_kv, s.engram_normed, s.engram_kv, (c.hc + 1) * c.n_embd, width, n, ex, error)) {
-        return false;
-      }
-      HY4_CHECK(hy4_add_bias_rows(s.engram_kv, l.engram_kv_b.f32(), n, c.hc + 1, c.n_embd, st));
-      HY4_CHECK(hy4_engram_apply(s.h, s.engram_kv, l.engram_gate.f32(), l.engram_hc_scale.f32(),
-                                 l.engram_pre_gamma.f32(), s.engram_any + std::size_t(e) * n, n, c.hc, c.n_embd,
-                                 kEngramEps, st));
+      HY4_CHECK(hy4_engram_apply(s.h, projected, l.engram_gate.f32(),
+                                 l.engram_hc_scale.f32(),
+                                 l.engram_pre_gamma.f32(), s.engram_any, n,
+                                 c.hc, c.n_embd, kEngramEps, st));
     }
 
     const bool attn_needs_f32 = c.has_indexer[il] || reads_f32(l.wq_a) ||
@@ -1710,6 +1763,11 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
       y_norm = l.ffn_post_norm.f32();
 
     if (first.probe_) {
+      if (!s.host_h) {
+        const std::size_t capacity = wide ? m.MaxChunk() : Model::kVecMax;
+        if (!HostAlloc(&s.host_h, capacity * c.hc * c.n_embd, &m.allocations_))
+          return Fail(error, "hy4: layer probe allocation failed");
+      }
       HY4_CHECK(apply_post());
       HY4_CHECK(hipMemcpyAsync(s.host_h, s.h, std::size_t{n} * c.hc * c.n_embd * sizeof(float),
                                hipMemcpyDeviceToHost, st));
@@ -1775,6 +1833,9 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
       }
     }
     m.logits_owners_.clear();
+    // Even a host-only head reuses the device rows. Retire the old
+    // generation before the first write, including on an error path.
+    ++m.logits_gen_;
   }
   const bool lazy = !wide && !first.through_logits_ &&
                     std::ranges::all_of(parts, [](const PassPart& pp) {
@@ -1810,8 +1871,7 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
                                st));
       HY4_CHECK(hipStreamSynchronize(st));
       Session& se = *parts.front().session;
-      const std::uint64_t gen = ++m.logits_gen_;
-      se.logits_gen_ = gen;
+      se.logits_gen_ = m.logits_gen_;
       se.logits_row0_ = 0;
       se.logits_count_ = 1;
       se.last_row_ = 0;
@@ -1827,13 +1887,12 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
                                std::size_t{n} * sizeof(std::int32_t),
                                hipMemcpyDeviceToHost, st));
       HY4_CHECK(hipStreamSynchronize(st));
-      const std::uint64_t gen = ++m.logits_gen_;
       for (const Rows& part : rows) {
         Session& se = *part.session;
         const PassPart& pp = parts[&part - rows.data()];
         if (part.n == 0)
           continue;
-        se.logits_gen_ = gen;
+        se.logits_gen_ = m.logits_gen_;
         se.logits_on_host_ = false;
         if (pp.all_logits) {
           se.logits_row0_ = part.row0;
@@ -1904,16 +1963,29 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
                     se.chunk_rope_.end());
     se.rope_delta_ = se.chunk_delta_;
   }
+  // All gathers, four projections and the existing final stream sync passed.
+  if (memo)
+    memo->Commit(memo_slot, engram_ids.data());
   return true;
 }
 
 namespace {
 
-// Weights read ahead in decode passes while a layer's small kernels leave
-// memory idle (E86, E125): the attention gate during the attention, the shared
-// expert after it, the latent projection during routing, and the next layer's
-// query projections after the experts. Passes of more than eight tokens were
-// not measured.
+// If an operation fails before the main stream has joined the side stream,
+// don't let a subsequent pass reuse its scratch while it is still writing.
+struct SideGuard {
+  hipStream_t stream;
+  bool active = false;
+  ~SideGuard() {
+    if (active)
+      (void)hipStreamSynchronize(stream);
+  }
+};
+
+// Read weights ahead during short decode passes (E86, E125): the attention
+// gate when not computed concurrently, the shared expert after attention,
+// the latent projection during routing and the next layer's query projections
+// after the experts. Passes of more than eight tokens were not measured.
 constexpr std::uint32_t kReadAheadTokens = 8;
 constexpr std::uint64_t kReadAheadGate = std::uint64_t{16} << 20;
 constexpr std::uint64_t kReadAheadShared = std::uint64_t{8} << 20;
@@ -2032,16 +2104,34 @@ bool Session::Attention(std::span<const Rows> parts, std::uint32_t il,
   // q_rope rotation directly into the tail copy.
   auto* qh = reinterpret_cast<std::uint16_t*>(s.qfull);
   if (batched) {
-    HY4_CHECK(hy4_mla_absorb_rope(l.wk_b_q, l.wk_b_d, s.q, s.rope, hw, base, qh,
-                                  n, heads, nope, c.n_rot, c.kv_lora, st));
+    HY4_CHECK(hy4_mla_absorb_rope(l.wk_b.data, s.q, s.rope, hw, base, qh, n,
+                                  heads, nope, c.n_rot, c.kv_lora, st));
   } else {
     HY4_CHECK(hy4_gemv_q8_0_grouped(l.wk_b.data, s.q, s.qfull, c.kv_lora, nope, heads, n,
                                     std::uint64_t{heads} * c.head_k, c.head_k, std::uint64_t{heads} * dk, dk, st));
   }
   if (c.has_indexer[il] && !IndexerProject(parts, il, n, error))
     return false;
-  if (!batched && n <= kReadAheadTokens)
-    m.ReadAhead(kReadAheadGate, l.attn_gate);
+  SideGuard gate_guard{m.side_stream_};
+  float* gate = nullptr;
+  if (!batched && n <= kReadAheadTokens) {
+    if (n == 1 && first.tap_index_.empty() &&
+        l.attn_gate.type == HY4_TYPE_Q8_0 &&
+        DecodeGemv(l.attn_gate, heads * c.head_v, c.n_embd, n, ex)) {
+      // The indexer can still use s.gate as score space. Singleton decode
+      // uses only row zero of qfull/attv; borrow the next backed row of C.
+      gate = s.ffn_c + std::size_t{heads} * std::max(dk, c.head_v);
+      HY4_CHECK(hipEventRecord(m.side_start_, st));
+      HY4_CHECK(hipStreamWaitEvent(m.side_stream_, m.side_start_, 0));
+      gate_guard.active = true;
+      HY4_CHECK(hy4_gemv(l.attn_gate.type, l.attn_gate.data, s.cur, gate,
+                         heads * c.head_v, c.n_embd, n, nullptr,
+                         m.side_stream_));
+      HY4_CHECK(hipEventRecord(m.side_done_, m.side_stream_));
+    } else {
+      m.ReadAhead(kReadAheadGate, l.attn_gate);
+    }
+  }
   // Each session's rows: its cache, its keys and its selection.
   for (const Rows& part : parts) {
     if (!part.session->Attend(il, part.row0, part.n, fused_kv_store, error))
@@ -2124,9 +2214,14 @@ bool Session::Attention(std::span<const Rows> parts, std::uint32_t il,
                                      nullptr, /*input_ready=*/true))
         return Fail(error, "hy4: HaloTQ fused attn_gate+wo failed");
     } else {
-      if (!MatVecGate(l.attn_gate, s.cur, s.gate, s.attv, heads * c.head_v,
-                      c.n_embd, n, ex, error))
+      if (gate) {
+        HY4_CHECK(hipStreamWaitEvent(st, m.side_done_, 0));
+        gate_guard.active = false;
+        HY4_CHECK(hy4_sigmoid_mul(s.attv, gate, heads * c.head_v, st));
+      } else if (!MatVecGate(l.attn_gate, s.cur, s.gate, s.attv,
+                             heads * c.head_v, c.n_embd, n, ex, error)) {
         return false;
+      }
       if (!MatVec(l.wo, s.attv, s.y, c.n_embd, heads * c.head_v, n, ex, error))
         return false;
     }
@@ -2290,23 +2385,31 @@ bool Session::Indexer(std::uint32_t il, std::uint32_t row0, std::uint32_t n,
   const std::uint32_t top = c.idx_top_k / c.kpool - 1;
   const std::uint32_t n_pool_max = (pos0 + n - 1) / c.kpool;
   if (n_pool_max <= top) return true;
-  // Scores and selections in slices of kScoreRows tokens, so that the score
-  // buffer stays [kScoreRows][pools] however wide the pass; each token's
-  // selection depends only on its own visible pools.
+  // The key compressor has finished with ffn_b. Borrow its backed rows
+  // until the attention gate; the session fallback fits a full decode.
+  // A token's selection depends only on its own visible pools.
+  const std::size_t cells =
+      n > Model::kResidentRows ? s.ffn_b_capacity : s.ffn_b_resident;
+  const auto step = static_cast<std::uint32_t>(std::clamp<std::size_t>(
+      cells / n_pool_max, Model::kVecMax, Model::kScoreRows));
+  float* score = step > Model::kVecMax ? s.ffn_b : score_;
   const std::uint32_t n_sel_row = (top + 1) * c.kpool;
-  for (std::uint32_t t = 0; t < n; t += Model::kScoreRows) {
-    const std::uint32_t rows = std::min(Model::kScoreRows, n - t);
+  // HC has consumed the mix. Attend reads each part's selection and copies
+  // any draft tap on this stream before the next part or HC reuses x.
+  auto* selection = reinterpret_cast<std::int32_t*>(s.x);
+  for (std::uint32_t t = 0; t < n; t += step) {
+    const std::uint32_t rows = std::min(step, n - t);
     const std::uint32_t pools_max = (pos0 + t + rows - 1) / c.kpool;
     const std::size_t r = std::size_t{row0} + t;
     HY4_CHECK(hy4_indexer_score(
         s.iq + r * c.idx_heads * d, s.iw + r * c.idx_heads, idx_pooled_[il],
-        s.n_pool + r, pools_max, score_, rows, c.idx_heads, d, st));
-    HY4_CHECK(hy4_kpool_select(score_, s.n_pool + r, pools_max, s.pos + r, top,
-                               c.kpool, sel_ + std::size_t{t} * n_sel_row, rows,
-                               st));
+        s.n_pool + r, pools_max, score, rows, c.idx_heads, d, st));
+    HY4_CHECK(hy4_kpool_select(score, s.n_pool + r, pools_max, s.pos + r, top,
+                               c.kpool, selection + std::size_t{t} * n_sel_row,
+                               rows, st));
   }
-  *sel = sel_;
-  *n_sel = (top + 1) * c.kpool;
+  *sel = selection;
+  *n_sel = n_sel_row;
   return true;
 }
 
@@ -2369,6 +2472,51 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
 
   const std::uint32_t f = c.n_ff_exp;
   const std::uint32_t used = c.n_expert_used;
+  const auto fp32_type = [](int type) {
+    return type == HY4_TYPE_Q8_0 || type == HY4_TYPE_Q4_K ||
+           type == HY4_TYPE_Q4_PANEL || type == HY4_TYPE_Q5_K ||
+           type == HY4_TYPE_Q6_K;
+  };
+  const bool fp32_experts =
+      fp32_type(l.gate_exps.type) && fp32_type(l.up_exps.type) &&
+      fp32_type(l.down_exps.type) && c.n_latent % 256 == 0 && f % 256 == 0;
+  const bool read_ahead = !batched && n <= kReadAheadTokens;
+  const auto route = [&](const Exec& router) {
+    // Use the matrix-core router even for a one-token prompt tail: its
+    // logits differ from the decode kernel's in the last bits.
+    if (batched && l.gate_inp.type == HY4_TYPE_BF16 && c.n_embd % 32 == 0) {
+      HY4_CHECK(hy4_gemm_nt_bf16_wmma(
+          s.cur, static_cast<const std::uint16_t*>(l.gate_inp.data), s.logits_r,
+          n, c.n_expert, c.n_embd, router.stream));
+    } else if (!MatVec(l.gate_inp, s.cur, s.logits_r, c.n_expert, c.n_embd, n,
+                       router, error)) {
+      return false;
+    }
+    if (read_ahead && router.stream == st)
+      m.ReadAhead(kReadAheadLatent, l.routed_down);
+    HY4_CHECK(hy4_route(s.logits_r, l.exp_bias ? l.exp_bias.f32() : nullptr,
+                        s.ids, s.route_w, n, c.n_expert, used,
+                        c.expert_norm ? 1 : 0, c.expert_scale, router.stream));
+    return true;
+  };
+
+  // In multi-token decode the BF16 router only reads cur, and neither it
+  // nor the expert plan needs the shared and latent GEMVs' split scratch.
+  SideGuard side_guard{m.side_stream_};
+  const bool overlap_route = !batched && n > 1 && fp32_experts &&
+                             l.gate_inp.type == HY4_TYPE_BF16 &&
+                             m.side_stream_ != nullptr;
+  if (overlap_route) {
+    HY4_CHECK(hipEventRecord(m.side_start_, st));
+    HY4_CHECK(hipStreamWaitEvent(m.side_stream_, m.side_start_, 0));
+    side_guard.active = true;
+    if (!route(Exec{m.side_stream_, nullptr}))
+      return false;
+    HY4_CHECK(hy4_expert_plan(s.ids, n * used, s.route_plan, m.side_stream_));
+    HY4_CHECK(hipEventRecord(m.side_done_, m.side_stream_));
+  }
+
+  bool latent_ready = false;
   // In batched MoE prefill, s.ffn_b is unused by the routed path (which writes
   // SwiGLU outputs directly to s.ffn_c), so a non-EXL3 shared expert can run
   // concurrently on side_stream_ using slices of s.ffn_b while the routed
@@ -2381,14 +2529,6 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
       l.up_shexp.type != kTypeExl3 && l.down_shexp.type != kTypeExl3 &&
       l.gate_shexp.type != kTypeHaloTq && l.up_shexp.type != kTypeHaloTq &&
       l.down_shexp.type != kTypeHaloTq;
-  struct SideGuard {
-    hipStream_t stream{nullptr};
-    bool active{false};
-    ~SideGuard() {
-      if (active && stream)
-        (void)hipStreamSynchronize(stream);
-    }
-  } side_guard{m.side_stream_, false};
   if (overlap_shared) {
     HY4_CHECK(hipEventRecord(m.side_start_, st));
     HY4_CHECK(hipStreamWaitEvent(m.side_stream_, m.side_start_, 0));
@@ -2450,27 +2590,23 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
     if (!SwigluVec(l.gate_shexp, l.up_shexp, s.ffn_a, s.ffn_b, s.ffn_c, f,
                    s.cur, c.n_embd, n, ex, error, cur_half))
       return false;
-    if (!MatVec(l.down_shexp, s.ffn_c, s.shared, c.n_embd, f, n, ex, error))
+    if (overlap_route && n >= 3 && ex.gemv_scratch && c.n_embd == 3072 &&
+        f == 1536 && c.n_latent == f && l.down_shexp.type == HY4_TYPE_Q8_0 &&
+        l.routed_down.type == HY4_TYPE_Q8_0 &&
+        DecodeGemv(l.down_shexp, c.n_embd, f, n, ex) &&
+        DecodeGemv(l.routed_down, f, c.n_embd, n, ex)) {
+      HY4_CHECK(hy4_gemv_q8_0_shared_latent(l.down_shexp.data, s.ffn_c,
+                                            s.shared, l.routed_down.data, s.cur,
+                                            s.latent, n, ex.gemv_scratch, st));
+      latent_ready = true;
+    } else if (!MatVec(l.down_shexp, s.ffn_c, s.shared, c.n_embd, f, n, ex,
+                       error)) {
       return false;
+    }
   }
 
-  // Router on the full-width input; experts in the latent space.
-  // Prompt passes of every size take the matrix-core router, one token too: its
-  // logits differ from the exact kernel's in the last bits.
-  if (batched && l.gate_inp.type == HY4_TYPE_BF16 && c.n_embd % 32 == 0) {
-    HY4_CHECK(hy4_gemm_nt_bf16_wmma(
-        s.cur, static_cast<const std::uint16_t*>(l.gate_inp.data), s.logits_r,
-        n, c.n_expert, c.n_embd, st));
-  } else if (!MatVec(l.gate_inp, s.cur, s.logits_r, c.n_expert, c.n_embd, n, ex,
-                     error)) {
+  if (!overlap_route && !route(ex))
     return false;
-  }
-  const bool read_ahead = !batched && n <= kReadAheadTokens;
-  if (read_ahead)
-    m.ReadAhead(kReadAheadLatent, l.routed_down);
-  HY4_CHECK(hy4_route(s.logits_r, l.exp_bias ? l.exp_bias.f32() : nullptr,
-                      s.ids, s.route_w, n, c.n_expert, used,
-                      c.expert_norm ? 1 : 0, c.expert_scale, st));
   if (batched) {
     // The latent in binary16, the routed kernels' input format: each value
     // rounds once, as the kernels' staging rounded the FP32 latent.
@@ -2578,8 +2714,8 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
                                c.n_embd, c.rms_eps, st));
     return true;
   }
-  if (!MatVec(l.routed_down, s.cur, s.latent, c.n_latent, c.n_embd, n, ex,
-              error))
+  if (!latent_ready && !MatVec(l.routed_down, s.cur, s.latent, c.n_latent,
+                               c.n_embd, n, ex, error))
     return false;
   const auto read_next_layer = [&] {
     if (read_ahead && il + 1 < c.n_layer) {
@@ -2630,15 +2766,14 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
   // FP32 expert GEMVs: SwiGLU(gate, up) times the route weight, then down.
   // A verify pass reads each expert's rows once and gives every slot the
   // bits of one-token decoding.
-  const auto fp32_type = [](int type) {
-    return type == HY4_TYPE_Q8_0 || type == HY4_TYPE_Q4_K ||
-           type == HY4_TYPE_Q5_K || type == HY4_TYPE_Q6_K;
-  };
-  if (fp32_type(l.gate_exps.type) && fp32_type(l.up_exps.type) &&
-      fp32_type(l.down_exps.type) && c.n_latent % 256 == 0 && f % 256 == 0) {
+  if (fp32_experts) {
     const std::uint32_t slots = n * used;
-    if (n > 1)
+    if (overlap_route) {
+      HY4_CHECK(hipStreamWaitEvent(st, m.side_done_, 0));
+      side_guard.active = false;
+    } else if (n > 1) {
       HY4_CHECK(hy4_expert_plan(s.ids, slots, s.route_plan, st));
+    }
     const std::int32_t* plan = n > 1 ? s.route_plan : nullptr;
     HY4_CHECK(hy4_gemv_experts_mixed(
         l.gate_exps.type, l.gate_exps.data, ExpertBytes(l.gate_exps),

@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "kernels/rocm/hy4_kernels.h"
+#include "runtime/hy4_engram.hpp"
 #include "runtime/hy4_internal.hpp"
 
 namespace gufo::models::hy4_flash {
@@ -888,6 +889,26 @@ bool Drafter::DraftBatch(std::span<const Session* const> sessions,
   const std::uint32_t B = max_count + 1 - shift;
   const Config& c = target_.config();
   const Weights& tw = target_.weights();
+  // In single-session DFly2.1 the anchor and each resolved slot can start
+  // the first Engram layer's reads while the remaining slots run. These are
+  // cache hints only: verification still gathers its actual token sequence.
+  const bool batch_prefix = from_anchor_ && !has_ac_ && ns == 1;
+  std::int32_t known[kBlock];
+  std::size_t n_known = 0;
+  std::vector<std::uint64_t> rows;
+  const auto prefetch = [&](std::int32_t token) {
+    if (rows.empty())
+      return;
+    const Session& se = *sessions.front();
+    target_.EngramRowsLookahead(se.History(), {known, n_known}, {&token, 1},
+                                se.Position(), 0, rows.data());
+    target_.Engram().Prefetch(rows);
+    known[n_known++] = token;
+  };
+  if (batch_prefix && !c.engram_layers.empty()) {
+    rows.resize(c.EngramCols());
+    prefetch(anchors.front());
+  }
   Buffers& b = *buf_;
   hipStream_t st = target_.stream();
   const Exec ex{st, target_.blas_, false, target_.gemv_scratch_,
@@ -1114,7 +1135,6 @@ bool Drafter::DraftBatch(std::span<const Session* const> sessions,
   // compute the 113 MiB Q4_K prefix once across all remaining slots on the
   // first slot that passes confidence instead of re-reading it per drafted
   // token.
-  const bool batch_prefix = from_anchor_ && !has_ac_ && ns == 1;
   bool precomputed_prefix = false;
   std::uint32_t prefix_base_slot = 0;
   const std::size_t vstride = c.n_vocab;
@@ -1128,6 +1148,7 @@ bool Drafter::DraftBatch(std::span<const Session* const> sessions,
         return false;
       prev[s] = forced[s][k - 1];
       drafts[s]->push_back(prev[s]);
+      prefetch(prev[s]);
       ++total_drafted;
       return true;
     };
@@ -1417,6 +1438,7 @@ bool Drafter::DraftBatch(std::span<const Session* const> sessions,
                     ? io.best[r]
                     : tables[s]->ids[io.best[r] - head_rows_];
       drafts[s]->push_back(prev[s]);
+      prefetch(prev[s]);
       ++total_drafted;
     }
   }

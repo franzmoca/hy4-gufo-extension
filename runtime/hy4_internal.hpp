@@ -16,6 +16,21 @@ struct Model::Shards {
   std::unique_ptr<exl3::Pack> exl3_pack;    // mapped EXL3 safetensors files
 };
 
+// Post-bias projections for complete singleton gathers, local to this model.
+// Keys are ordered by module and head. A zero age denotes an unpublished slot.
+struct EngramMemo {
+  static constexpr std::uint32_t kSlots = 32;
+  static constexpr std::uint32_t kModules = 4;
+  static constexpr std::uint32_t kCols = 16;
+  static constexpr std::uint32_t kWidth = 5 * 3072;
+  static constexpr std::uint32_t kFloats = kSlots * kModules * kWidth;
+  std::uint64_t keys[kSlots][kModules * kCols];
+  std::uint32_t age[kSlots]{};
+
+  std::uint32_t Acquire(const std::uint64_t* ids, bool* hit);
+  void Commit(std::uint32_t slot, const std::uint64_t* ids);
+};
+
 /// Device scratch for one evaluation of up to Model::MaxChunk() tokens.
 struct Model::Scratch {
   // Inputs (device) and pinned host staging.
@@ -53,6 +68,7 @@ struct Model::Scratch {
   float* engram_any = nullptr;
   float* engram_normed = nullptr;  // [chunk][cols * d]
   float* engram_kv = nullptr;      // [chunk][(hc + 1) n_embd]
+  std::unique_ptr<EngramMemo> engram_memo;  // decode only
   // Residual streams and per-layer activations.
   float* h = nullptr;     // [chunk][hc][n_embd]
   float* post = nullptr;  // [chunk][hc]
@@ -79,6 +95,8 @@ struct Model::Scratch {
   // FFN.
   float* ffn_a = nullptr;   // [chunk * used][max(n_ff_dense, n_ff_exp)]
   float* ffn_b = nullptr;
+  std::size_t ffn_b_resident = 0;  // floats backed even for a narrow pass
+  std::size_t ffn_b_capacity = 0;
   float* ffn_c = nullptr;
   float* latent = nullptr;  // [chunk][n_latent]
   float* logits_r = nullptr;  // [chunk][n_expert]

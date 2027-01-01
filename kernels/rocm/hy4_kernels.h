@@ -27,6 +27,11 @@ enum {
   HY4_TYPE_F8_E4M3 = 43,
 };
 
+/* Device-only Q4_K layout for routed experts. Each panel holds six K blocks,
+ * each with all 16 headers followed by all 16 payloads. Same bytes as GGUF. */
+enum { HY4_TYPE_Q4_PANEL = -12, HY4_PANEL_ROWS = 16, HY4_PANEL_COLS = 1536 };
+int hy4_pack_q4_experts(void* w, uint32_t rows, hipStream_t stream);
+
 /* dst[i] = src[ids[i]] for n rows of row_bytes bytes (a multiple of 4). */
 int hy4_gather_rows(const void* src, uint64_t row_bytes, const int32_t* ids,
                     uint32_t n, void* dst, hipStream_t stream);
@@ -173,6 +178,12 @@ int hy4_gemv_experts_mixed(int type, const void* w, uint64_t expert_bytes,
 int hy4_gemv_pair(int type, const void* w1, float* y1, uint32_t m1,
                   const void* w2, float* y2, uint32_t m2, const float* x,
                   uint32_t k, uint32_t n, void* scratch, hipStream_t stream);
+/* Two Q8_0 projections in one split grid: shared = down [3072,1536] mid,
+ * latent = routed_down [1536,3072] cur. Requires scratch and 3..16 tokens. */
+int hy4_gemv_q8_0_shared_latent(const void* down, const float* mid,
+                                float* shared, const void* routed_down,
+                                const float* cur, float* latent, uint32_t n,
+                                void* scratch, hipStream_t stream);
 /* Gate and up matrices of one type and shape over one x, fused with the
  * SwiGLU: y = silu(min(gate x, limit)) * clamp(up x, +-limit) (no clamp for
  * limit <= 0), each product as hy4_gemv computes it. */
@@ -200,29 +211,23 @@ int hy4_gemv_q5_0_pair_strided(const void* w1, const void* w2, const float* x,
                                float* y, uint32_t m, uint32_t k, uint32_t n,
                                hipStream_t stream);
 
-/* Splits Q8_0 blocks into their values as binary16 bits (q, 32 per block)
- * and their scales (d, one per block), for hy4_mla_absorb. */
-int hy4_q8_0_split(const void* src, uint64_t blocks, uint16_t* q, float* d,
-                   hipStream_t stream);
-
 /* MLA query absorption for prefill passes, on the matrix cores: out[t, h] =
  * [wk_b[h] . q[t, h, 0:nope], q[t, h, nope:nope + n_rot]] as binary16 bits,
- * [n][heads][kv_lora + n_rot], with wk_b [heads][kv_lora][nope] split by
- * hy4_q8_0_split and q [n][heads][nope + n_rot]. q is rounded to binary16,
+ * [n][heads][kv_lora + n_rot], with Q8_0 wk_b [heads][kv_lora][nope]
+ * and q [n][heads][nope + n_rot]. q is rounded to binary16,
  * the weights are exact, and each output sums in an order independent of n.
  * kv_lora must be 512, nope a multiple of 32 up to 256, n_rot a multiple of 8
  * up to 128. */
-int hy4_mla_absorb(const uint16_t* wq, const float* wd, const float* q,
-                   uint16_t* out, uint32_t n, uint32_t heads, uint32_t nope,
-                   uint32_t n_rot, uint32_t kv_lora, hipStream_t stream);
+int hy4_mla_absorb(const void* wk_b, const float* q, uint16_t* out, uint32_t n,
+                   uint32_t heads, uint32_t nope, uint32_t n_rot,
+                   uint32_t kv_lora, hipStream_t stream);
 
 /* Same as hy4_mla_absorb, fusing interleaved 3D M-RoPE on the n_rot tail of q
  * into the binary16 copy (avoids a separate Rope pass over q). */
-int hy4_mla_absorb_rope(const uint16_t* wq, const float* wd, const float* q,
-                        const int32_t* pos, const int32_t* pos_hw, float base,
-                        uint16_t* out, uint32_t n, uint32_t heads,
-                        uint32_t nope, uint32_t n_rot, uint32_t kv_lora,
-                        hipStream_t stream);
+int hy4_mla_absorb_rope(const void* wk_b, const float* q, const int32_t* pos,
+                        const int32_t* pos_hw, float base, uint16_t* out,
+                        uint32_t n, uint32_t heads, uint32_t nope,
+                        uint32_t n_rot, uint32_t kv_lora, hipStream_t stream);
 
 /* Rotates consecutive pairs (rope type NORM) of the last n_rot values of
  * each of `heads` rows per token: row (t, h) starts at x + t * tok_stride +
